@@ -6,6 +6,9 @@
 
 test "editor: opens with the demo project and all five tabs" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
     assert t.text("nav/app/ui/edit/hero/head/stats") == "3 layers | 29 keys"
     assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:01:06"
@@ -58,6 +61,9 @@ test "editor: opens with the demo project and all five tabs" {
 
 test "editor: transport plays, pauses, scrubs, skips with debounce and jogs frames" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     // Play advances through the timer.
     t.tap("nav/app/ui/edit/hero/transport/play")
     assert t.app.state.transport.playing == true
@@ -140,6 +146,9 @@ test "editor: transport plays, pauses, scrubs, skips with debounce and jogs fram
 
 test "editor: adds, selects, duplicates, splits and deletes layers with undo and redo" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/edit/add_row/add_text")
     assert t.text("nav/app/ui/edit/hero/head/stats") == "4 layers | 34 keys"
     assert t.text("nav/app/ui/edit/layers/layer_4/top/name") == "Text 4"
@@ -216,6 +225,9 @@ test "editor: adds, selects, duplicates, splits and deletes layers with undo and
 
 test "editor: keyframes toggle from the inspector and locked layers refuse edits" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     let keys0 = t.app.state.project.key_count()
     assert keys0 == 29
     // Scale of Moon Clip has keys at 0, 4 and 8 s; 1.2 s is between keys.
@@ -262,6 +274,9 @@ test "editor: keyframes toggle from the inspector and locked layers refuse edits
 
 test "fx: wave sharpness sliders, sample count and motion blur math update live" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t1")
     assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +35%"
     assert t.text("nav/app/ui/fx/wave/amount_head/amount_label") == "50%"
@@ -328,6 +343,9 @@ test "fx: wave sharpness sliders, sample count and motion blur math update live"
 
 test "export: renders, caches, serves hits, cancels and clears" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t2")
     assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 30 fps | 12000 kbps"
     assert t.text("nav/app/ui/export/job/head/state") == "Idle"
@@ -411,6 +429,9 @@ test "export: renders, caches, serves hits, cancels and clears" {
 
 test "scripts: built-ins write keys, log, respect budget cancel and undo" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t3")
     assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
     assert t.text("nav/app/ui/scripts/engine/status") == "Pick a script to run on the selected layer"
@@ -476,6 +497,9 @@ test "scripts: built-ins write keys, log, respect budget cancel and undo" {
 
 test "settings: local only, no account gate or policy UI" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t4")
     assert t.text("nav/app/ui/settings/about/title") == "Tsuki"
     assert t.text("nav/app/ui/settings/about/version") == "Version 1.7.2 (46) - pure Blood, Bone Native UI"
@@ -488,14 +512,21 @@ test "settings: local only, no account gate or policy UI" {
 
 test "settings: theme, move style, save project and restore it from storage" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t4")
     assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Dark"
     assert t.text("nav/app/ui/settings/preferences/pref_row/move_style") == "Motion: Tsuki"
     assert t.text("nav/app/ui/settings/preferences/pref_note") == "Projects are stored as JSON on this device."
-    // Theme toggle flips the app palette immediately.
+    // Theme toggle flips the app palette immediately and persists to storage.
     t.tap("nav/app/ui/settings/preferences/pref_row/theme")
     assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Light"
     assert t.app.state.settings.theme == "light"
+    let saved_settings = t.called("storage", "set")
+    assert saved_settings.starts_with("[\"tsuki_settings\",")
+    assert saved_settings.contains("theme")
+    assert saved_settings.contains("light")
     t.tap("nav/app/ui/settings/preferences/pref_row/theme")
     assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Dark"
     assert t.app.state.settings.theme == "dark"
@@ -506,6 +537,10 @@ test "settings: theme, move style, save project and restore it from storage" {
     t.tap("nav/app/ui/settings/preferences/pref_row/move_style")
     assert t.text("nav/app/ui/settings/preferences/pref_row/move_style") == "Motion: Tsuki"
     assert t.app.state.settings.move_style == "tsuki"
+    // Every preference change writes the whole settings JSON again.
+    let again = t.called("storage", "set")
+    assert again.starts_with("[\"tsuki_settings\",")
+    assert again.contains("tsuki_move_style")
     // Save writes the project JSON through the storage bridge.
     let saved = core.project_to_json(t.app.state.project)
     t.tap("nav/app/ui/settings/preferences/pref_row/save_proj")
@@ -542,6 +577,9 @@ test "settings: theme, move style, save project and restore it from storage" {
 
 test "app: renders and navigates under the Android environment" {
     let t = bone.Test.open_in<State, Msg>(initial(), bone.Env { platform: .Android, dark: true, width: 393.0, height: 852.0, top: 24.0, bottom: 24.0 }, draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
     assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
     t.tap("nav/app/ui/tabs/t1")
     assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +35%"

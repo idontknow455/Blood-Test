@@ -73,6 +73,8 @@ pub struct State {
     settings: core.Settings = core.Settings {}
     tab: u32 = 0
     now_ms: i64 = 0
+    loading_settings: bool = false
+    settings_loaded: bool = false
     wave_expanded: bool = false
     loading_project: bool = false
     export_preset: str = "1080p30"
@@ -90,7 +92,9 @@ fn new_job(p: core.Project, preset: str) -> core.ExportJob {
 }
 
 pub fn initial() -> State {
-    State {}
+    let s = State {}
+    s.loading_settings = true
+    s
 }
 
 @derive(Eq)
@@ -142,6 +146,7 @@ pub enum Msg {
     SaveProject
     LoadProject
     ProjectLoaded(str)
+    SettingsLoaded(str)
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +155,20 @@ pub enum Msg {
 
 fn State.snap(mut s: State) {
     s.history.push(s.project.clone())
+}
+
+/// Writes the settings JSON through the storage bridge (SharedPreferences on Android).
+fn State.save_settings(s: State, mut cmds: bone.Cmds<Msg>) {
+    cmds.save("tsuki_settings", core.settings_to_json(s.settings))
+}
+
+/// Asks the storage bridge for the saved settings; the reply lands in `.SettingsLoaded`.
+/// `View.call` (issued from `draw` while `loading_settings` is set) carries the reply tag,
+/// so this only guards against a second load.
+fn State.load_settings(mut s: State) {
+    if !s.settings_loaded && !s.loading_settings {
+        s.loading_settings = true
+    }
 }
 
 /// Recomputes the export job (cache key, frame count) after the project or preset changes.
@@ -456,9 +475,22 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
 
         .ToggleTheme => {
             s.settings.theme = if s.settings.theme == "light" { "dark" } else { "light" }
+            s.save_settings(mut cmds)
         }
         .ToggleMoveStyle => {
             s.settings.move_style = if s.settings.move_style == "transform" { "tsuki" } else { "transform" }
+            s.save_settings(mut cmds)
+        }
+        .SettingsLoaded(body) => {
+            s.loading_settings = false
+            let parsed = core.settings_from_json(body)
+            if body.trim() != "" {
+                s.settings = parsed
+                s.settings_loaded = true
+            } else {
+                // Nothing saved yet: keep the defaults, but mark the load done so it is not retried.
+                s.settings_loaded = true
+            }
         }
         .SaveProject => {
             let json = core.project_to_json(s.project)
@@ -623,6 +655,9 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
     if s.export.is_running() { v.every("export_tick", 50.0, .Tick) }
     if s.loading_project {
         v.call("load_proj", "storage", "get", "[\"tsuki_project\"]") { move r => .ProjectLoaded(r.body.clone()) }
+    }
+    if s.loading_settings {
+        v.call("load_settings", "storage", "get", "[\"tsuki_settings\"]") { move r => .SettingsLoaded(r.body.clone()) }
     }
     let titles = ["Editor", "Effects", "Export", "Scripts", "Settings"]
     let ti = if s.tab > 4 { 0 } else { s.tab }
