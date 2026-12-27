@@ -53,7 +53,7 @@ jobs:
           bash tools/build-android.sh
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: Tsuki-apk
           path: dist/Tsuki-*.apk
