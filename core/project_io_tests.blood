@@ -46,12 +46,10 @@ test "io: names with quotes and newlines survive JSON" {
 }
 
 test "io: settings use the tsuki_settings keys" {
-    let s = settings_from_json("{\"theme\":\"light\",\"tsuki_move_style\":\"transform\",\"autosave\":false,\"worker_url\":\"https://x.test\",\"bot_username\":\"suki_bot\"}")
+    let s = settings_from_json("{\"theme\":\"light\",\"tsuki_move_style\":\"transform\",\"autosave\":false}")
     assert s.theme == "light"
     assert s.move_style == "transform"
     assert s.autosave == false
-    assert s.worker_url == "https://x.test"
-    assert s.bot_username == "suki_bot"
     let text = settings_to_json(s)
     assert text.contains("\"tsuki_move_style\":\"transform\"")
     assert text.contains("\"theme\":\"light\"")

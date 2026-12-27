@@ -1,0 +1,6 @@
+﻿namespace core
+
+/// App identity shown in the UI and used by the export cache key.
+pub const APP_VERSION: str = "1.7.2"
+pub const APP_BUILD: u32 = 46
+pub const PLATFORM: str = "android"

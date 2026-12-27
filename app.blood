@@ -1,7 +1,7 @@
 ﻿/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
 ///
 /// Android entry points: State, Msg, on, draw, Sound.
-/// All editing, playback, effect, script, policy and export logic lives in the
+/// All editing, playback, effect, script and export logic lives in the
 /// dependency-free `core` package; this file is only the reactive shell.
 namespace app
 
@@ -75,9 +75,6 @@ pub struct State {
     now_ms: i64 = 0
     wave_expanded: bool = false
     loading_project: bool = false
-    policy: core.AccountPolicy = core.AccountPolicy { uid: "local-demo", account_status: "ACTIVE", telegram_linked: true, policy_ttl_sec: 900 }
-    policy_text: str = ""
-    policy_status: str = "No policy applied - showing verified demo account"
     export_preset: str = "1080p30"
     script_log: Vec<str> = []
     script_status: str = "Pick a script to run on the selected layer"
@@ -139,11 +136,7 @@ pub enum Msg {
     ResetBudget
     CancelRun
     ClearLog
-    // Account and settings
-    PolicyText(str)
-    ApplyPolicy
-    ClearPolicy
-    DemoPolicy(u32)
+    // Settings
     ToggleTheme
     ToggleMoveStyle
     SaveProject
@@ -461,34 +454,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
             s.script_status = "Log cleared"
         }
 
-        .PolicyText(t) => { s.policy_text = move t }
-        .ApplyPolicy => {
-            let parsed = core.policy_from_json(s.policy_text)
-            if parsed is .Some(p) {
-                s.policy = p.clone()
-                let g = s.policy.gate()
-                s.policy_status = "Policy applied: ${core.GateState.label(g)}"
-            } else {
-                s.policy_status = "Invalid policy JSON"
-            }
-        }
-        .ClearPolicy => {
-            s.policy_text = ""
-            s.policy_status = "Policy text cleared"
-        }
-        .DemoPolicy(k) => {
-            let now = s.now_ms
-            s.policy = match k {
-                0 => core.AccountPolicy { uid: "demo-active", account_status: "ACTIVE", telegram_linked: true, telegram_username: "tsuki_fan", issued_at_ms: now, policy_ttl_sec: 900 }
-                1 => core.AccountPolicy { uid: "demo-suspended", account_status: "SUSPENDED", telegram_linked: true, suspension_expires_at_ms: now + 86400000, custom_message: "Your account is suspended for 24 hours." }
-                2 => core.AccountPolicy.local_banned_fallback("Your account has been permanently disabled.")
-                3 => core.AccountPolicy { uid: "demo-link", account_status: "ACTIVE", telegram_linked: false, pending_telegram_username: "tsuki_user", bot_username: "tsuki_bot", custom_message: "Link your Telegram account to continue." }
-                4 => core.AccountPolicy { uid: "demo-refresh", account_status: "ACTIVE", telegram_linked: true, verification_required: true, verification_reason: "Re-verify your Telegram session." }
-                5 => core.AccountPolicy.local_offline("offline-local")
-                _ => core.AccountPolicy { uid: "demo-limited", account_status: "ACTIVE", telegram_linked: true, restricted_features: ["export"], custom_message: "Export is temporarily restricted." }
-            }
-            s.policy_status = "Demo policy loaded"
-        }
         .ToggleTheme => {
             s.settings.theme = if s.settings.theme == "light" { "dark" } else { "light" }
         }
@@ -659,7 +624,7 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
     if s.loading_project {
         v.call("load_proj", "storage", "get", "[\"tsuki_project\"]") { move r => .ProjectLoaded(r.body.clone()) }
     }
-    let titles = ["Editor", "Effects", "Export", "Scripts", "Account"]
+    let titles = ["Editor", "Effects", "Export", "Scripts", "Settings"]
     let ti = if s.tab > 4 { 0 } else { s.tab }
     let title = titles[ti.to_u64()].clone()
     v.stack("nav") { mut v =>
@@ -669,7 +634,7 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
                     1 => effects_tab(s, lk, mut v)
                     2 => export_tab(s, lk, mut v)
                     3 => scripts_tab(s, lk, mut v)
-                    4 => account_tab(s, lk, mut v)
+                    4 => settings_tab(s, lk, mut v)
                     _ => editor(s, lk, mut v)
                 }
                 tab_bar(s, lk, mut v)
@@ -679,7 +644,7 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
 }
 
 fn tab_bar(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let tabs = ["Editor", "FX", "Export", "Scripts", "Account"]
+    let tabs = ["Editor", "FX", "Export", "Scripts", "Settings"]
     v.row("tabs", bone.Style {
         gap: 4.0
         padding_left: 10.0 + v.env.left
@@ -1075,70 +1040,20 @@ fn scripts_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Account and settings tab
+// Settings tab (local only: no account, no sign-in, no restrictions)
 // ---------------------------------------------------------------------------
 
-fn uid_text(uid: str) -> str {
-    if uid.len() == 0 { "(none)" } else { uid.clone() }
-}
-
-fn account_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
+fn settings_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
     let base = scroll_style(mut v)
-    let gate = s.policy.gate()
-    let gate_lab = core.GateState.label(gate)
-    let gate_col = match gate {
-        .Verified => lk.good
-        .RestrictedLock => lk.bad
-        .LinkRequired => lk.warn
-        .RefreshRequired => lk.warn
-        .Checking => lk.dim
-    }
-    let exp_ok = s.policy.feature_allowed("export")
-    let scr_ok = s.policy.feature_allowed("scripts")
-    let exp_col = if exp_ok { lk.good } else { lk.bad }
-    let scr_col = if scr_ok { lk.good } else { lk.bad }
     let theme_label = if s.settings.theme == "light" { "Theme: Light" } else { "Theme: Dark" }
     let move_label = if s.settings.move_style == "transform" { "Motion: Transform" } else { "Motion: Tsuki" }
-    v.scroll("account", base) { mut v =>
-        v.col("gate_card", card_style(lk), { mut v =>
-            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
-                v.text("title", "Account gate", title_style(lk))
-                v.text("gate_state", gate_lab, bone.Style { font_size: 11.0, weight: .Bold, color: gate_col, background: gate_col.fade(0.14), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
-            })
-            v.text("gate_detail", s.policy.display_message("No account policy loaded."), bone.Style { font_size: 13.0, color: lk.ink })
-            v.text("gate_uid", "uid ${uid_text(s.policy.uid)} | status ${s.policy.account_status}", hint_style(lk))
-            v.row("features", bone.Style { gap: 6.0, wrap: true }, { mut v =>
-                v.text("feat_export", if exp_ok { "Export: allowed" } else { "Export: blocked" }, bone.Style { font_size: 11.0, weight: .Semibold, color: exp_col, background: exp_col.fade(0.12), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
-                v.text("feat_scripts", if scr_ok { "Scripts: allowed" } else { "Scripts: blocked" }, bone.Style { font_size: 11.0, weight: .Semibold, color: scr_col, background: scr_col.fade(0.12), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
-            })
-            v.text("policy_status", s.policy_status, bone.Style { font_size: 12.0, color: lk.accent })
+    v.scroll("settings", base) { mut v =>
+        v.col("about", card_style(lk), { mut v =>
+            v.text("title", "Tsuki", bone.Style { font_size: 22.0, weight: .Bold, color: lk.ink })
+            v.text("version", "Version ${core.APP_VERSION} (${core.APP_BUILD}) - pure Blood, Bone Native UI", hint_style(lk))
+            v.text("locals", "No account, no sign-in, no restrictions. Everything runs locally on this device.", bone.Style { font_size: 12.0, color: lk.dim })
         })
-
-        v.col("policy_edit", card_style(lk), { mut v =>
-            v.text("title", "POLICY JSON", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
-            v.field("policy_json", s.policy_text, bone.Field { placeholder: "Paste account policy JSON from the worker", multiline: true, autocorrect: false, capitalize: .None }, field_style(lk)) { move t => .PolicyText(move t) }
-            v.row("actions", bone.Style { gap: 6.0, align: .Center }, { mut v =>
-                v.button("policy_apply", "Apply policy", .ApplyPolicy, primary_btn(lk))
-                v.button("policy_clear", "Clear", .ClearPolicy, op_btn(lk))
-            })
-            v.text("policy_fmt", "Fields: uid, accountStatus, telegramLinked, restrictedFeatures, customMessage, verificationRequired, suspensionExpiresAt, policyTtlSec.", hint_style(lk))
-        })
-
-        v.col("demos", card_style(lk), { mut v =>
-            v.text("title", "DEMO POLICIES", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
-            v.row("demo_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
-                v.button("demo_active", "Active", .DemoPolicy(0), op_btn(lk))
-                v.button("demo_suspended", "Suspended", .DemoPolicy(1), op_btn(lk))
-                v.button("demo_banned", "Banned", .DemoPolicy(2), op_btn(lk))
-                v.button("demo_link", "Link required", .DemoPolicy(3), op_btn(lk))
-                v.button("demo_refresh", "Refresh required", .DemoPolicy(4), op_btn(lk))
-                v.button("demo_offline", "Offline local", .DemoPolicy(5), op_btn(lk))
-                v.button("demo_limited", "Export limited", .DemoPolicy(6), op_btn(lk))
-            })
-            v.text("demo_note", "Demo policies exercise the same gate logic used for real worker responses.", hint_style(lk))
-        })
-
-        v.col("settings", card_style(lk), { mut v =>
+        v.col("preferences", card_style(lk), { mut v =>
             v.text("title", "PREFERENCES", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
             v.row("pref_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
                 v.button("theme", theme_label, .ToggleTheme, op_btn(lk))
@@ -1147,7 +1062,7 @@ fn account_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
                 v.button("load_proj", "Load project", .LoadProject, op_btn(lk))
             })
             v.text("notice", s.notice, bone.Style { font_size: 12.0, color: lk.accent })
-            v.text("pref_note", "Projects are stored as JSON on this device. Tsuki ${core.APP_VERSION} (${core.APP_BUILD}) - pure Blood, Bone Native UI.", hint_style(lk))
+            v.text("pref_note", "Projects are stored as JSON on this device.", hint_style(lk))
         })
     }
 }

@@ -41,7 +41,7 @@ test "editor: opens with the demo project and all five tabs" {
     assert t.text("nav/app/ui/tabs/t1") == "FX"
     assert t.text("nav/app/ui/tabs/t2") == "Export"
     assert t.text("nav/app/ui/tabs/t3") == "Scripts"
-    assert t.text("nav/app/ui/tabs/t4") == "Account"
+    assert t.text("nav/app/ui/tabs/t4") == "Settings"
     t.tap("nav/app/ui/tabs/t1")
     assert t.app.state.tab == 1
     assert t.has("nav/app/ui/fx/wave/head/sharp_label")
@@ -51,7 +51,7 @@ test "editor: opens with the demo project and all five tabs" {
     t.tap("nav/app/ui/tabs/t3")
     assert t.has("nav/app/ui/scripts/engine/status")
     t.tap("nav/app/ui/tabs/t4")
-    assert t.has("nav/app/ui/account/gate_card/head/gate_state")
+    assert t.has("nav/app/ui/settings/about/title")
     t.tap("nav/app/ui/tabs/t0")
     assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
 }
@@ -474,107 +474,42 @@ test "scripts: built-ins write keys, log, respect budget cancel and undo" {
     assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "144000000 left"
 }
 
-test "account: gate states, feature restrictions, demo policies and JSON apply" {
+test "settings: local only, no account gate or policy UI" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
     t.tap("nav/app/ui/tabs/t4")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "No account policy loaded."
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid local-demo | status ACTIVE"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "No policy applied - showing verified demo account"
-    // Banned account locks everything.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_banned")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Restricted"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Your account has been permanently disabled."
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: blocked"
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Demo policy loaded"
-    // Suspended account.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_suspended")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Restricted"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Your account is suspended for 24 hours."
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-suspended | status SUSPENDED"
-    // Telegram link required.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_link")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Link required"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Link your Telegram account to continue."
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-link | status ACTIVE"
-    // Session refresh required.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_refresh")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Refresh required"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Re-verify your Telegram session."
-    // Offline local mode verifies the gate but blocks cloud sync only.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_offline")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Offline local mode. Connect to the internet to verify Telegram."
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
-    assert t.app.state.policy.feature_allowed("cloud_sync") == false
-    // Linked account with export restricted.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_limited")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
-    // Active account.
-    t.tap("nav/app/ui/account/demos/demo_row/demo_active")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-active | status ACTIVE"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
-    // Apply a worker policy from pasted JSON.
-    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-42\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":true}")
-    assert t.app.state.policy_text.len() > 0
-    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Verified"
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-42 | status ACTIVE"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "No account policy loaded."
-    // Worker policy with restricted features and a custom message.
-    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-7\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":true,\"restrictedFeatures\":[\"export\"],\"customMessage\":\"Export paused\"}")
-    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Verified"
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-7 | status ACTIVE"
-    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Export paused"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
-    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
-    // Worker policy without a Telegram link asks for the link.
-    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-8\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":false,\"botUsername\":\"tsuki_bot\"}")
-    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Link required"
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Link required"
-    // Invalid JSON is rejected and leaves the current policy in place.
-    t.type_text("nav/app/ui/account/policy_edit/policy_json", "not json at all")
-    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Invalid policy JSON"
-    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-8 | status ACTIVE"
-    // Clear empties the editor text.
-    t.tap("nav/app/ui/account/policy_edit/actions/policy_clear")
-    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy text cleared"
-    assert t.app.state.policy_text == ""
+    assert t.text("nav/app/ui/settings/about/title") == "Tsuki"
+    assert t.text("nav/app/ui/settings/about/version") == "Version 1.7.2 (46) - pure Blood, Bone Native UI"
+    assert t.text("nav/app/ui/settings/about/locals") == "No account, no sign-in, no restrictions. Everything runs locally on this device."
+    assert t.has("nav/app/ui/settings/preferences/pref_row/theme")
+    assert !t.has("nav/app/ui/account/gate_card/head/gate_state")
+    assert !t.has("nav/app/ui/settings/policy_edit/policy_json")
+    assert !t.has("nav/app/ui/settings/demos/demo_row/demo_active")
 }
 
 test "settings: theme, move style, save project and restore it from storage" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
     t.tap("nav/app/ui/tabs/t4")
-    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Dark"
-    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Tsuki"
-    assert t.text("nav/app/ui/account/settings/pref_note") == "Projects are stored as JSON on this device. Tsuki 1.7.2 (46) - pure Blood, Bone Native UI."
+    assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Dark"
+    assert t.text("nav/app/ui/settings/preferences/pref_row/move_style") == "Motion: Tsuki"
+    assert t.text("nav/app/ui/settings/preferences/pref_note") == "Projects are stored as JSON on this device."
     // Theme toggle flips the app palette immediately.
-    t.tap("nav/app/ui/account/settings/pref_row/theme")
-    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Light"
+    t.tap("nav/app/ui/settings/preferences/pref_row/theme")
+    assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Light"
     assert t.app.state.settings.theme == "light"
-    t.tap("nav/app/ui/account/settings/pref_row/theme")
-    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Dark"
+    t.tap("nav/app/ui/settings/preferences/pref_row/theme")
+    assert t.text("nav/app/ui/settings/preferences/pref_row/theme") == "Theme: Dark"
     assert t.app.state.settings.theme == "dark"
     // Move style toggle.
-    t.tap("nav/app/ui/account/settings/pref_row/move_style")
-    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Transform"
+    t.tap("nav/app/ui/settings/preferences/pref_row/move_style")
+    assert t.text("nav/app/ui/settings/preferences/pref_row/move_style") == "Motion: Transform"
     assert t.app.state.settings.move_style == "transform"
-    t.tap("nav/app/ui/account/settings/pref_row/move_style")
-    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Tsuki"
+    t.tap("nav/app/ui/settings/preferences/pref_row/move_style")
+    assert t.text("nav/app/ui/settings/preferences/pref_row/move_style") == "Motion: Tsuki"
     assert t.app.state.settings.move_style == "tsuki"
     // Save writes the project JSON through the storage bridge.
     let saved = core.project_to_json(t.app.state.project)
-    t.tap("nav/app/ui/account/settings/pref_row/save_proj")
-    assert t.text("nav/app/ui/account/settings/notice") == "Project saved to device storage"
+    t.tap("nav/app/ui/settings/preferences/pref_row/save_proj")
+    assert t.text("nav/app/ui/settings/preferences/notice") == "Project saved to device storage"
     let args = t.called("storage", "set")
     assert args.starts_with("[\"tsuki_project\",")
     assert args.len() > saved.len()
@@ -585,7 +520,7 @@ test "settings: theme, move style, save project and restore it from storage" {
     assert t.text("nav/app/ui/edit/hero/head/stats") == "2 layers | 17 keys"
     // Load asks storage and restores the saved snapshot when the reply arrives.
     t.tap("nav/app/ui/tabs/t4")
-    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    t.tap("nav/app/ui/settings/preferences/pref_row/load_proj")
     assert t.app.state.loading_project == true
     assert t.called("storage", "get") != ""
     t.reply("storage", 200, saved)
@@ -595,13 +530,13 @@ test "settings: theme, move style, save project and restore it from storage" {
     assert t.text("nav/app/ui/edit/hero/preview/caption") == "Moon Clip (visible) - coverage 100% at 1.20s"
     // A missing or corrupt snapshot is reported without touching the project.
     t.tap("nav/app/ui/tabs/t4")
-    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    t.tap("nav/app/ui/settings/preferences/pref_row/load_proj")
     t.reply("storage", 0, "")
-    assert t.text("nav/app/ui/account/settings/notice") == "No saved project found"
+    assert t.text("nav/app/ui/settings/preferences/notice") == "No saved project found"
     assert t.app.state.project.layers.len() == 3
-    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    t.tap("nav/app/ui/settings/preferences/pref_row/load_proj")
     t.reply("storage", 200, "not a project")
-    assert t.text("nav/app/ui/account/settings/notice") == "No saved project found"
+    assert t.text("nav/app/ui/settings/preferences/notice") == "No saved project found"
     assert t.app.state.project.layers.len() == 3
 }
 
@@ -617,7 +552,7 @@ test "app: renders and navigates under the Android environment" {
     t.tap("nav/app/ui/tabs/t3")
     assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
     t.tap("nav/app/ui/tabs/t4")
-    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    assert t.text("nav/app/ui/settings/about/title") == "Tsuki"
     t.tap("nav/app/ui/tabs/t0")
     t.tap("nav/app/ui/edit/hero/transport/play")
     t.wait(200.0)

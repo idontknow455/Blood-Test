@@ -128,7 +128,12 @@ priv fn j_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
     fallback
 }
 
-priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool { std.json_read_bool(v, key, fallback) }
+priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(n) { return n }
+    }
+    fallback
+}
 
 priv fn j_str(v: view std.json.Value, key: str, fallback: str) -> str {
     if v.get_view(key) is .Some(x) {
@@ -233,9 +238,6 @@ pub struct Settings {
     pub move_style: str = "tsuki"
     pub autosave: bool = true
     pub ruler_snapped: bool = true
-    pub worker_url: str = ""
-    pub bot_username: str = ""
-    pub policy_json: str = ""
 }
 
 pub fn move_style_norm(raw: str) -> str {
@@ -251,11 +253,7 @@ pub fn settings_to_json(s: Settings) -> str {
     out.push(json_escape(s.theme))
     out.push("\",\"tsuki_move_style\":\"")
     out.push(json_escape(move_style_norm(s.move_style)))
-    out.push("\",\"autosave\":${s.autosave},\"ruler_snapped\":${s.ruler_snapped},\"worker_url\":\"")
-    out.push(json_escape(s.worker_url))
-    out.push("\",\"bot_username\":\"")
-    out.push(json_escape(s.bot_username))
-    out.push("\"}")
+    out.push("\",\"autosave\":${s.autosave},\"ruler_snapped\":${s.ruler_snapped}}")
     out
 }
 
@@ -267,7 +265,5 @@ pub fn settings_from_json(text: str) -> Settings {
         move_style: move_style_norm(j_str(root, "tsuki_move_style", "tsuki"))
         autosave: j_bool(root, "autosave", true)
         ruler_snapped: j_bool(root, "ruler_snapped", true)
-        worker_url: j_str(root, "worker_url", "")
-        bot_username: j_str(root, "bot_username", "")
     }
 }
