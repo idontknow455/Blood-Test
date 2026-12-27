@@ -1,0 +1,1182 @@
+/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
+///
+/// Android entry points: State, Msg, on, draw, Sound.
+/// All editing, playback, effect, script, policy and export logic lives in the
+/// dependency-free `core` package; this file is only the reactive shell.
+namespace app
+
+// ---------------------------------------------------------------------------
+// Theme
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct Look {
+    paper: bone.Color
+    card: bone.Color
+    card2: bone.Color
+    ink: bone.Color
+    dim: bone.Color
+    line: bone.Color
+    accent: bone.Color
+    accent2: bone.Color
+    warn: bone.Color
+    good: bone.Color
+    bad: bone.Color
+    on_accent: bone.Color
+}
+
+fn look(dark: bool) -> Look {
+    if dark {
+        Look {
+            paper: bone.rgb(0x0D0E13)
+            card: bone.rgb(0x161822)
+            card2: bone.rgb(0x1F2230)
+            ink: bone.rgb(0xF3F5FB)
+            dim: bone.rgb(0x9CA3B8)
+            line: bone.rgb(0x2A2E3F)
+            accent: bone.rgb(0x8B7CFF)
+            accent2: bone.rgb(0xFF7BB0)
+            warn: bone.rgb(0xFFB454)
+            good: bone.rgb(0x4ADE9B)
+            bad: bone.rgb(0xFF6B6B)
+            on_accent: bone.rgb(0xFFFFFF)
+        }
+    } else {
+        Look {
+            paper: bone.rgb(0xF3F4F9)
+            card: bone.rgb(0xFFFFFF)
+            card2: bone.rgb(0xE9ECF5)
+            ink: bone.rgb(0x14161F)
+            dim: bone.rgb(0x5B6276)
+            line: bone.rgb(0xD9DDEA)
+            accent: bone.rgb(0x5A4BE8)
+            accent2: bone.rgb(0xE24A8F)
+            warn: bone.rgb(0xC97A12)
+            good: bone.rgb(0x169B62)
+            bad: bone.rgb(0xD64545)
+            on_accent: bone.rgb(0xFFFFFF)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State and messages
+// ---------------------------------------------------------------------------
+
+pub struct State {
+    project: core.Project
+    history: core.History
+    transport: core.Transport
+    export: core.ExportJob
+    cache: core.ExportCache
+    budget: core.RunBudget
+    settings: core.Settings
+    tab: u32
+    now_ms: i64
+    wave_expanded: bool
+    loading_project: bool
+    policy: core.AccountPolicy
+    policy_text: str
+    policy_status: str
+    export_preset: str
+    script_log: Vec<str>
+    script_status: str
+    notice: str
+}
+
+/// Builds an export job keyed to the current project and preset. The simulated encoder runs at
+/// 600 fps so a 10 s timeline finishes in ten 50 ms ticks (real encoding is reported by the media layer).
+fn new_job(p: core.Project, preset: str) -> core.ExportJob {
+    let job = core.ExportJob.new(p, preset)
+    job.render_fps = 600
+    job
+}
+
+pub fn initial() -> State {
+    let p = core.Project.demo()
+    State {
+        project: p.clone()
+        history: core.History.new()
+        transport: core.Transport.new()
+        export: new_job(p, "1080p30")
+        cache: core.ExportCache.new()
+        budget: core.RunBudget.new()
+        settings: core.Settings {}
+        tab: 0
+        now_ms: 0
+        wave_expanded: false
+        loading_project: false
+        policy: core.AccountPolicy { uid: "local-demo", account_status: "ACTIVE", telegram_linked: true, policy_ttl_sec: 900 }
+        policy_text: ""
+        policy_status: "No policy applied - showing verified demo account"
+        export_preset: "1080p30"
+        script_log: []
+        script_status: "Pick a script to run on the selected layer"
+        notice: "Welcome to Tsuki"
+    }
+}
+
+@derive(Eq)
+pub enum Msg {
+    Tab(u32)
+    Tick
+    // Editor
+    TogglePlay
+    SkipBack
+    SkipForward
+    ToggleJog
+    ToggleLoop
+    Scrub(f32)
+    SelectLayer(u64)
+    AddLayer(u32)
+    DeleteLayer
+    DuplicateLayer
+    SplitLayer
+    MoveLayerUp
+    MoveLayerDown
+    ToggleVisible(u64)
+    ToggleLock(u64)
+    ToggleKey(u32)
+    Undo
+    Redo
+    // Effects
+    SetSharp(f32)
+    SetWaveAmount(f32)
+    SetWaveSpeed(f32)
+    SetExpand(bool)
+    ToggleBlur(bool)
+    SetShutter(f32)
+    SetSamples(f32)
+    ResetFx
+    // Export
+    PickPreset(str)
+    StartExport
+    CancelExport
+    RemoveCache(str)
+    ClearCache
+    // Scripts
+    RunScript(str)
+    ResetBudget
+    CancelRun
+    ClearLog
+    // Account and settings
+    PolicyText(str)
+    ApplyPolicy
+    ClearPolicy
+    DemoPolicy(u32)
+    ToggleTheme
+    ToggleMoveStyle
+    SaveProject
+    LoadProject
+    ProjectLoaded(str)
+}
+
+// ---------------------------------------------------------------------------
+// State helpers
+// ---------------------------------------------------------------------------
+
+fn State.snap(mut s: State) {
+    s.history.push(s.project.clone())
+}
+
+/// Recomputes the export job (cache key, frame count) after the project or preset changes.
+fn State.touch(mut s: State) {
+    if !s.export.is_running() {
+        let preset = s.export_preset.clone()
+        s.export = new_job(s.project, preset)
+    }
+}
+
+fn estimate_bytes(job: core.ExportJob) -> u64 {
+    let pr = core.preset_by_id(job.preset_id)
+    let fps = if pr.fps < 1.0 { 1.0 } else { pr.fps }
+    let secs = job.total_frames.to_f32() / fps
+    let bytes = pr.bitrate_kbps.to_f32() * 125.0 * secs
+    if bytes < 1.0 { 1 } else { bytes.to_u64() }
+}
+
+fn State.tick(mut s: State) {
+    if s.transport.playing {
+        s.transport.tick(mut s.project, 0.033)
+    }
+    if s.export.is_running() {
+        let _more = s.export.tick(50)
+        if s.export.state == .Finalizing {
+            s.export.finish_tick()
+            let key = s.export.cache_key.clone()
+            let label = s.export.preset_label.clone()
+            let size = estimate_bytes(s.export)
+            let now = s.now_ms
+            s.cache.put(core.CacheEntry { key, label, size_bytes: size, created_ms: now })
+        }
+    }
+}
+
+fn State.skip(mut s: State, forward: bool) {
+    let now = s.now_ms
+    let ok = s.transport.skip_click(mut s.project, now, forward)
+    if ok {
+        if s.transport.jog {
+            s.notice = if forward { "Step +1 frame" } else { "Step -1 frame" }
+        } else {
+            s.notice = if forward { "Skipped forward 1s" } else { "Skipped back 1s" }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
+    s.now_ms = cmds.time()
+    match move msg {
+        .Tab(i) => { s.tab = if i > 4 { 0 } else { i } }
+        .Tick => { s.tick() }
+
+        .TogglePlay => {
+            s.transport.toggle(mut s.project)
+            s.notice = if s.transport.playing { "Playing" } else { "Paused" }
+            cmds.haptic(.Light)
+        }
+        .SkipBack => { s.skip(false) }
+        .SkipForward => { s.skip(true) }
+        .ToggleJog => {
+            let on_now = s.transport.toggle_jog()
+            s.notice = core.jog_banner(on_now)
+            cmds.haptic(.Light)
+        }
+        .ToggleLoop => {
+            s.transport.loop_on = !s.transport.loop_on
+            s.notice = if s.transport.loop_on { "Loop enabled" } else { "Play once" }
+        }
+        .Scrub(x) => {
+            let t = core.clamp_f32(x, 0.0, 1.0) * s.project.duration
+            if s.transport.playing {
+                s.transport.scrub_begin(mut s.project, t)
+                s.transport.scrub_end()
+                s.notice = "Paused for scrub"
+            } else {
+                s.project.set_playhead(t)
+            }
+        }
+        .SelectLayer(id) => {
+            s.project.select(id)
+            if s.project.selected_layer() is .Some(l) { s.notice = "Selected ${l.name}" }
+        }
+        .AddLayer(kind_code) => {
+            let kind = core.layer_kind_from_code(kind_code)
+            let n = s.project.layers.len() + 1
+            let nm = "${core.LayerKind.label(kind)} $n"
+            s.snap()
+            let _ = s.project.add_layer(nm, kind)
+            s.notice = "Added $nm"
+            s.touch()
+            cmds.haptic(.Light)
+        }
+        .DeleteLayer => {
+            if s.project.selected_layer() is .Some(l) {
+                let id = l.id
+                let nm = l.name.clone()
+                s.snap()
+                let _ = s.project.remove_layer(id)
+                s.notice = "Deleted $nm"
+                s.touch()
+            } else {
+                s.notice = "No layer selected"
+            }
+        }
+        .DuplicateLayer => {
+            if s.project.selected_layer() is .Some(l) {
+                let id = l.id
+                s.snap()
+                let nid = s.project.duplicate_layer(id)
+                if nid != 0 {
+                    s.notice = "Duplicated layer"
+                    s.touch()
+                }
+            } else {
+                s.notice = "No layer selected"
+            }
+        }
+        .SplitLayer => {
+            let at = s.project.playhead
+            let can = false
+            let id: u64 = 0
+            let nm = ""
+            let has = false
+            if s.project.selected_layer() is .Some(l) {
+                has = true
+                id = l.id
+                nm = l.name.clone()
+                if at > l.start + core.MIN_LEN && at < l.end - core.MIN_LEN { can = true }
+            }
+            if can {
+                s.snap()
+                let _ = s.project.split_layer(id, at)
+                s.notice = "Split $nm at ${std.text.fmt_f32_fixed(at, 2)}s"
+                s.touch()
+            } else if !has {
+                s.notice = "No layer selected"
+            } else {
+                s.notice = "Move the playhead inside the layer to split"
+            }
+        }
+        .MoveLayerUp => {
+            let n = s.project.layers.len()
+            let i = s.project.index()
+            if n > 0 && i + 1 < n {
+                s.snap()
+                s.project.move_layer(i, i + 1)
+                s.notice = "Raised layer"
+                s.touch()
+            } else {
+                s.notice = if n == 0 { "No layers" } else { "Already at the top" }
+            }
+        }
+        .MoveLayerDown => {
+            let n = s.project.layers.len()
+            let i = s.project.index()
+            if n > 0 && i > 0 {
+                s.snap()
+                s.project.move_layer(i, i - 1)
+                s.notice = "Lowered layer"
+                s.touch()
+            } else {
+                s.notice = if n == 0 { "No layers" } else { "Already at the bottom" }
+            }
+        }
+        .ToggleVisible(id) => {
+            s.snap()
+            s.project.toggle_visible(id)
+            s.notice = "Visibility toggled"
+            s.touch()
+        }
+        .ToggleLock(id) => {
+            s.snap()
+            s.project.toggle_lock(id)
+            s.notice = "Lock toggled"
+            s.touch()
+        }
+        .ToggleKey(prop) => {
+            if s.project.selected_layer() is .Some(l) {
+                if l.locked {
+                    s.notice = "Layer is locked"
+                } else {
+                    let id = l.id
+                    let t = s.project.playhead
+                    s.snap()
+                    let added = s.project.toggle_key(id, prop, t)
+                    if added { s.notice = "${core.prop_label(prop)} key added" } else { s.notice = "${core.prop_label(prop)} key removed" }
+                    s.touch()
+                }
+            } else {
+                s.notice = "Select a layer first"
+            }
+        }
+        .Undo => {
+            if s.history.undo(mut s.project) {
+                s.notice = "Undid last edit"
+                s.touch()
+            } else {
+                s.notice = "Nothing to undo"
+            }
+        }
+        .Redo => {
+            if s.history.redo(mut s.project) {
+                s.notice = "Redid edit"
+                s.touch()
+            } else {
+                s.notice = "Nothing to redo"
+            }
+        }
+
+        .SetSharp(x) => {
+            let v = core.clamp_f32(x, 0.0, 1.0) * 2.0 - 1.0
+            s.project.wave_sharpness = core.clamp_sharpness((v * 20.0).round() / 20.0)
+            s.touch()
+        }
+        .SetWaveAmount(x) => {
+            s.project.wave_amount = (core.clamp_f32(x, 0.0, 1.0) * 20.0).round() / 20.0
+            s.touch()
+        }
+        .SetWaveSpeed(x) => {
+            s.project.wave_speed = ((0.25 + core.clamp_f32(x, 0.0, 1.0) * 3.75) * 4.0).round() / 4.0
+            s.touch()
+        }
+        .SetExpand(on) => { s.wave_expanded = on }
+        .ToggleBlur(on) => {
+            if on {
+                if s.project.motion_shutter <= 0.0 { s.project.motion_shutter = 180.0 }
+            } else {
+                s.project.motion_shutter = 0.0
+            }
+            s.touch()
+        }
+        .SetShutter(x) => {
+            let raw = core.clamp_f32(x, 0.0, 1.0) * 360.0
+            let stepped = (raw / 5.0).round() * 5.0
+            s.project.motion_shutter = if stepped < 5.0 { 0.0 } else if stepped > 360.0 { 360.0 } else { stepped }
+            s.touch()
+        }
+        .SetSamples(x) => {
+            s.project.motion_samples = (1.0 + core.clamp_f32(x, 0.0, 1.0) * 63.0).round().to_u32()
+            s.touch()
+        }
+        .ResetFx => {
+            s.project.wave_sharpness = 0.0
+            s.project.wave_amount = 0.4
+            s.project.wave_speed = 1.0
+            s.project.motion_shutter = 0.0
+            s.project.motion_samples = 8
+            s.touch()
+        }
+
+        .PickPreset(id) => {
+            s.export_preset = move id
+            s.touch()
+        }
+        .StartExport => {
+            if !s.export.is_running() {
+                s.touch()
+                let key = s.export.cache_key.clone()
+                let hit = s.cache.contains(key)
+                let _ = s.cache.lookup(key)
+                s.export.begin(hit)
+                cmds.haptic(.Light)
+            }
+        }
+        .CancelExport => {
+            s.export.cancel()
+        }
+        .RemoveCache(key) => {
+            let _ = s.cache.remove(key)
+        }
+        .ClearCache => {
+            s.cache.clear()
+        }
+
+        .RunScript(id) => {
+            s.snap()
+            let run = core.run_builtin(mut s.project, mut s.budget, id)
+            s.script_log = run.log.clone()
+            if run.ok() {
+                s.script_status = "Ran $id: ${run.applied} ops applied"
+            } else {
+                s.script_status = "${run.aborted} after ${run.applied} ops"
+            }
+            s.touch()
+            cmds.haptic(.Light)
+        }
+        .ResetBudget => {
+            s.budget.reset()
+            s.script_status = "Instruction budget reset"
+        }
+        .CancelRun => {
+            s.budget.cancelled = true
+            s.script_status = "Cancellation requested - next run aborts"
+        }
+        .ClearLog => {
+            s.script_log.clear()
+            s.script_status = "Log cleared"
+        }
+
+        .PolicyText(t) => { s.policy_text = move t }
+        .ApplyPolicy => {
+            let parsed = core.policy_from_json(s.policy_text)
+            if parsed is .Some(p) {
+                s.policy = p.clone()
+                let g = s.policy.gate()
+                s.policy_status = "Policy applied: ${core.GateState.label(g)}"
+            } else {
+                s.policy_status = "Invalid policy JSON"
+            }
+        }
+        .ClearPolicy => {
+            s.policy_text = ""
+            s.policy_status = "Policy text cleared"
+        }
+        .DemoPolicy(k) => {
+            let now = s.now_ms
+            s.policy = match k {
+                0 => core.AccountPolicy { uid: "demo-active", account_status: "ACTIVE", telegram_linked: true, telegram_username: "tsuki_fan", issued_at_ms: now, policy_ttl_sec: 900 }
+                1 => core.AccountPolicy { uid: "demo-suspended", account_status: "SUSPENDED", telegram_linked: true, suspension_expires_at_ms: now + 86400000, custom_message: "Your account is suspended for 24 hours." }
+                2 => core.AccountPolicy.local_banned_fallback("Your account has been permanently disabled.")
+                3 => core.AccountPolicy { uid: "demo-link", account_status: "ACTIVE", telegram_linked: false, pending_telegram_username: "tsuki_user", bot_username: "tsuki_bot", custom_message: "Link your Telegram account to continue." }
+                4 => core.AccountPolicy { uid: "demo-refresh", account_status: "ACTIVE", telegram_linked: true, verification_required: true, verification_reason: "Re-verify your Telegram session." }
+                5 => core.AccountPolicy.local_offline("offline-local")
+                _ => core.AccountPolicy { uid: "demo-limited", account_status: "ACTIVE", telegram_linked: true, restricted_features: ["export"], custom_message: "Export is temporarily restricted." }
+            }
+            s.policy_status = "Demo policy loaded"
+        }
+        .ToggleTheme => {
+            s.settings.theme = if s.settings.theme == "light" { "dark" } else { "light" }
+        }
+        .ToggleMoveStyle => {
+            s.settings.move_style = if s.settings.move_style == "transform" { "tsuki" } else { "transform" }
+        }
+        .SaveProject => {
+            let json = core.project_to_json(s.project)
+            cmds.save("tsuki_project", json)
+            s.notice = "Project saved to device storage"
+        }
+        .LoadProject => {
+            s.loading_project = true
+        }
+        .ProjectLoaded(body) => {
+            s.loading_project = false
+            let parsed = core.project_from_json(body)
+            if parsed is .Some(p) {
+                s.project = p.clone()
+                s.history.clear()
+                s.transport.pause()
+                s.touch()
+                s.notice = "Project loaded"
+                s.tab = 0
+            } else {
+                s.notice = "No saved project found"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+fn card_style(lk: Look) -> bone.Style {
+    bone.Style {
+        background: lk.card
+        radius: 16.0
+        padding: 14.0
+        gap: 10.0
+        border_width: 1.0
+        border_color: lk.line
+    }
+}
+
+fn hint_style(lk: Look) -> bone.Style {
+    bone.Style { font_size: 11.0, color: lk.dim, line_height: 15.0 }
+}
+
+fn small_btn(lk: Look) -> bone.Style {
+    bone.Style {
+        flex: 1.0, padding_y: 11.0, radius: 12.0, font_size: 13.0, weight: .Semibold
+        color: lk.ink, background: lk.card2, press_opacity: 0.6
+    }
+}
+
+fn toggle_btn(lk: Look, on: bool) -> bone.Style {
+    bone.Style {
+        padding_x: 10.0, padding_y: 11.0, radius: 12.0, font_size: 12.0, weight: .Semibold
+        color: if on { lk.accent } else { lk.dim }
+        background: if on { lk.accent.fade(0.16) } else { lk.card2 }
+        press_opacity: 0.6
+    }
+}
+
+fn op_btn(lk: Look) -> bone.Style {
+    bone.Style {
+        padding_x: 11.0, padding_y: 8.0, radius: 10.0, font_size: 12.0, weight: .Semibold
+        color: lk.ink, background: lk.card2, press_opacity: 0.6
+    }
+}
+
+fn danger_btn(lk: Look) -> bone.Style {
+    bone.Style {
+        padding_x: 11.0, padding_y: 8.0, radius: 10.0, font_size: 12.0, weight: .Semibold
+        color: lk.bad, background: lk.bad.fade(0.12), press_opacity: 0.6
+    }
+}
+
+fn action_btn(lk: Look, enabled: bool) -> bone.Style {
+    bone.Style {
+        padding_x: 11.0, padding_y: 7.0, radius: 10.0, font_size: 12.0, weight: .Semibold
+        color: if enabled { lk.accent } else { lk.dim.fade(0.55) }
+        background: if enabled { lk.accent.fade(0.14) } else { lk.card2.fade(0.55) }
+        press_opacity: 0.6
+    }
+}
+
+fn primary_btn(lk: Look) -> bone.Style {
+    bone.Style {
+        padding_x: 14.0, padding_y: 10.0, radius: 12.0, font_size: 13.0, weight: .Bold
+        color: lk.on_accent, background: lk.accent, press_opacity: 0.7
+    }
+}
+
+fn chip_btn(lk: Look, active: bool) -> bone.Style {
+    bone.Style {
+        padding_x: 11.0, padding_y: 8.0, radius: 10.0, font_size: 12.0
+        weight: if active { .Bold } else { .Medium }
+        color: if active { lk.accent } else { lk.ink }
+        background: if active { lk.accent.fade(0.18) } else { lk.card2 }
+        border_width: if active { 1.0 } else { 0.0 }
+        border_color: lk.accent
+        press_opacity: 0.6
+    }
+}
+
+fn micro_btn(lk: Look, muted: bool) -> bone.Style {
+    bone.Style {
+        padding_x: 7.0, padding_y: 4.0, radius: 8.0, font_size: 10.0, weight: .Semibold
+        color: if muted { lk.dim } else { lk.warn }
+        background: if muted { lk.card } else { lk.warn.fade(0.14) }
+        press_opacity: 0.6
+    }
+}
+
+fn key_btn(lk: Look, on: bool) -> bone.Style {
+    bone.Style {
+        padding_x: 10.0, padding_y: 5.0, radius: 8.0, font_size: 11.0, weight: .Semibold
+        color: if on { lk.on_accent } else { lk.ink }
+        background: if on { lk.accent } else { lk.card2 }
+        press_opacity: 0.6
+    }
+}
+
+fn field_style(lk: Look) -> bone.Style {
+    bone.Style {
+        background: lk.card2, color: lk.ink, radius: 12.0, padding_x: 12.0, padding_y: 10.0
+        font_size: 13.0, border_width: 1.0, border_color: lk.line, min_height: 76.0
+    }
+}
+
+fn scroll_style(mut v: bone.View<Msg>) -> bone.Style {
+    bone.Style {
+        flex: 1.0
+        padding_left: 14.0 + v.env.left
+        padding_right: 14.0 + v.env.right
+        padding_top: 10.0
+        padding_bottom: 18.0
+        gap: 12.0
+    }
+}
+
+fn title_style(lk: Look) -> bone.Style {
+    bone.Style { font_size: 15.0, weight: .Bold, color: lk.ink, flex: 1.0 }
+}
+
+fn line_style(lk: Look) -> bone.Style {
+    bone.Style { font_size: 13.0, color: lk.ink }
+}
+
+fn mono_style(lk: Look, size: f32) -> bone.Style {
+    bone.Style { font_size: size, color: lk.dim, font: .Mono }
+}
+
+// ---------------------------------------------------------------------------
+// Draw
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: State, mut v: bone.View<Msg>) {
+    let dark = s.settings.theme != "light"
+    v.env.dark = dark
+    let lk = look(dark)
+    v.status_bar(if dark { .Light } else { .Dark })
+    if s.transport.playing { v.every("play_tick", 33.0, .Tick) }
+    if s.export.is_running() { v.every("export_tick", 50.0, .Tick) }
+    if s.loading_project {
+        v.call("load_proj", "storage", "get", "[\"tsuki_project\"]") { move r => .ProjectLoaded(r.body.clone()) }
+    }
+    let titles = ["Editor", "Effects", "Export", "Scripts", "Account"]
+    let ti = if s.tab > 4 { 0 } else { s.tab }
+    let title = titles[ti.to_u64()].clone()
+    v.stack("nav") { mut v =>
+        v.screen("app", bone.Screen { title: title.clone(), tint: lk.accent, background: lk.paper, title_color: lk.ink }) { mut v =>
+            v.col("ui", bone.Style { flex: 1.0 }, { mut v =>
+                match s.tab {
+                    1 => effects_tab(s, lk, mut v)
+                    2 => export_tab(s, lk, mut v)
+                    3 => scripts_tab(s, lk, mut v)
+                    4 => account_tab(s, lk, mut v)
+                    _ => editor(s, lk, mut v)
+                }
+                tab_bar(s, lk, mut v)
+            })
+        }
+    }
+}
+
+fn tab_bar(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let tabs = ["Editor", "FX", "Export", "Scripts", "Account"]
+    v.row("tabs", bone.Style {
+        gap: 4.0
+        padding_left: 10.0 + v.env.left
+        padding_right: 10.0 + v.env.right
+        padding_top: 8.0
+        padding_bottom: 8.0 + v.env.bottom
+        background: lk.card
+        border_top: 1.0
+        border_color: lk.line
+    }, { mut v =>
+        for i in 0..5u32 {
+            let sel = s.tab == i
+            v.button("t${i}", tabs[i.to_u64()], .Tab(i), bone.Style {
+                flex: 1.0, padding_y: 10.0, radius: 12.0, font_size: 12.0
+                weight: if sel { .Bold } else { .Medium }
+                color: if sel { lk.accent } else { lk.dim }
+                background: if sel { lk.accent.fade(0.16) } else { lk.card }
+                press_opacity: 0.6
+            })
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Editor tab
+// ---------------------------------------------------------------------------
+
+fn skip_label(s: State, forward: bool) -> str {
+    let unit = if s.transport.jog { "1f" } else { "1s" }
+    if forward { "+$unit" } else { "-$unit" }
+}
+
+fn preview_caption(s: State) -> str {
+    let t = s.project.playhead
+    let cov_pct: i64 = 0
+    let name = "No layer selected"
+    let vis = "hidden"
+    if s.project.selected_layer() is .Some(l) {
+        cov_pct = (l.coverage(t) * 100.0).round().to_i64()
+        name = l.name.clone()
+        vis = if l.visible { "visible" } else { "hidden" }
+    }
+    "$name ($vis) - coverage $cov_pct% at ${std.text.fmt_f32_fixed(t, 2)}s"
+}
+
+fn layer_meta(l: core.Layer, p: core.Project) -> str {
+    let op = l.value_at(0, p.playhead)
+    let cov = (l.coverage(p.playhead) * 100.0).round().to_i64()
+    let op_pct = (op * 100.0).round().to_i64()
+    "${std.text.fmt_f32_fixed(l.start, 2)}-${std.text.fmt_f32_fixed(l.end, 2)}s | opacity $op_pct% | ${std.text.fmt_f32_fixed(l.speed, 2)}x | coverage $cov%"
+}
+
+fn layer_row(s: State, lk: Look, idx: u64, mut v: bone.View<Msg>) {
+    let l = s.project.layers[idx].clone()
+    let is_sel = l.id == s.project.selected
+    let row_style = bone.Style {
+        padding: 10.0, radius: 12.0, gap: 5.0
+        background: if is_sel { lk.accent.fade(0.14) } else { lk.card2 }
+        border_width: if is_sel { 1.0 } else { 0.0 }
+        border_color: lk.accent
+        press_opacity: 0.85
+    }
+    v.col("layer_${l.id}", row_style, { mut v =>
+        v.on_press(.SelectLayer(l.id))
+        v.row("top", bone.Style { gap: 8.0, align: .Center }, { mut v =>
+            v.space("chip", bone.Style { width: 10.0, height: 10.0, radius: 5.0, background: bone.rgb(l.tint) })
+            v.text("name", l.name, bone.Style { font_size: 14.0, weight: .Semibold, color: lk.ink, flex: 1.0 })
+            v.text("kind", core.LayerKind.label(l.kind), bone.Style { font_size: 11.0, color: lk.dim })
+            v.button("vis", if l.visible { "Shown" } else { "Hidden" }, .ToggleVisible(l.id), micro_btn(lk, l.visible))
+            v.button("lock", if l.locked { "Locked" } else { "Free" }, .ToggleLock(l.id), micro_btn(lk, !l.locked))
+        })
+        v.text("meta", layer_meta(l, s.project), bone.Style { font_size: 11.0, color: lk.dim, tabular: true })
+    })
+}
+
+fn inspector(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let sl = core.Layer.new(0, "", .Video)
+    let has_sel = false
+    if s.project.selected_layer() is .Some(l) {
+        sl = l.clone()
+        has_sel = true
+    }
+    if !has_sel { return }
+    let t = s.project.playhead
+    v.col("insp", card_style(lk), { mut v =>
+        v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+            v.text("title", "Keyframes - ${sl.name}", title_style(lk))
+            v.text("hint", "at ${std.text.fmt_f32_fixed(t, 2)}s", hint_style(lk))
+        })
+        for pr in 0..5u32 {
+            let tr = sl.track(pr)
+            let near = false
+            if tr.index_near(t) is .Some(k) { near = k < tr.len() }
+            v.row("kp_${pr}", bone.Style { gap: 8.0, align: .Center, padding_y: 3.0 }, { mut v =>
+                v.text("label", core.prop_label(pr), bone.Style { font_size: 12.0, color: lk.dim, width: 72.0 })
+                v.text("value", core.format_value(pr, sl.value_at(pr, t)), bone.Style { font_size: 13.0, weight: .Semibold, color: lk.ink, flex: 1.0, tabular: true })
+                v.text("count", "${tr.len()} keys", hint_style(lk))
+                v.button("key", if near { "Unkey" } else { "Key" }, .ToggleKey(pr), key_btn(lk, near))
+            })
+        }
+        v.text("lock_hint", if sl.locked { "Layer is locked - unlock it to edit keyframes." } else { "Key adds or removes a keyframe at the playhead." }, hint_style(lk))
+    })
+}
+
+fn editor(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let base = scroll_style(mut v)
+    v.scroll("edit", base) { mut v =>
+        let sel_tint = if s.project.layers.len() > 0 { core.layer_tint(s.project.selected) } else { 0x5B8DEF }
+        let tint_c = bone.rgb(sel_tint)
+        v.col("hero", bone.Style {
+            background: lk.card, radius: 18.0, padding: 14.0, gap: 10.0
+            border_width: 1.0, border_color: lk.line
+        }, { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("name", s.project.name, bone.Style { font_size: 20.0, weight: .Bold, color: lk.ink, flex: 1.0 })
+                v.text("stats", "${count_label(s.project.layers.len(), "layer")} | ${count_label(s.project.key_count(), "key")}", bone.Style { font_size: 12.0, color: lk.dim })
+            })
+            v.col("preview", bone.Style {
+                height: 132.0, radius: 14.0, padding: 14.0, gap: 4.0, justify: .End
+                background: tint_c, gradient_to: tint_c.mix(bone.BLACK, 0.72), gradient_angle: 135.0
+            }, { mut v =>
+                v.text("tc", s.project.timecode(), bone.Style { font_size: 32.0, weight: .Bold, color: bone.WHITE, font: .Mono })
+                v.text("caption", preview_caption(s), bone.Style { font_size: 12.0, color: bone.WHITE.fade(0.84) })
+            })
+            v.slider("scrub", core.clamp_f32(s.project.playhead / (if s.project.duration < 0.01 { 0.01 } else { s.project.duration }), 0.0, 1.0), lk.accent, bone.Style { height: 30.0 }, { x => .Scrub(x) })
+            v.row("transport", bone.Style { gap: 6.0, align: .Center }, { mut v =>
+                v.button("back", skip_label(s, false), .SkipBack, small_btn(lk))
+                v.button("play", if s.transport.playing { "Pause" } else { "Play" }, .TogglePlay, bone.Style {
+                    flex: 1.3, padding_y: 11.0, radius: 12.0, font_size: 14.0, weight: .Bold
+                    color: lk.on_accent, background: lk.accent, press_opacity: 0.7
+                })
+                v.button("fwd", skip_label(s, true), .SkipForward, small_btn(lk))
+                v.button("loop", if s.transport.loop_on { "Loop" } else { "Once" }, .ToggleLoop, toggle_btn(lk, s.transport.loop_on))
+                v.button("jog", "Jog", .ToggleJog, toggle_btn(lk, s.transport.jog))
+            })
+            v.text("jog_banner", core.jog_banner(s.transport.jog), bone.Style {
+                font_size: 11.0, weight: .Semibold
+                color: if s.transport.jog { lk.warn } else { lk.dim }
+            })
+            v.text("notice", s.notice, bone.Style { font_size: 12.0, color: lk.accent })
+        })
+
+        v.row("add_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+            v.button("add_text", "+ Text", .AddLayer(2), op_btn(lk))
+            v.button("add_video", "+ Video", .AddLayer(0), op_btn(lk))
+            v.button("add_image", "+ Image", .AddLayer(1), op_btn(lk))
+            v.button("add_audio", "+ Audio", .AddLayer(3), op_btn(lk))
+            v.button("add_adjust", "+ Adjust", .AddLayer(4), op_btn(lk))
+            v.button("add_null", "+ Null", .AddLayer(5), op_btn(lk))
+        })
+
+        v.col("layers", card_style(lk), { mut v =>
+            v.row("layers_head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("layers_title", "Layers", title_style(lk))
+                v.button("undo", "Undo", .Undo, action_btn(lk, s.history.can_undo()))
+                v.button("redo", "Redo", .Redo, action_btn(lk, s.history.can_redo()))
+            })
+            if s.project.layers.len() == 0 {
+                v.text("no_layers", "No layers yet. Add one above.", hint_style(lk))
+            }
+            let n = s.project.layers.len()
+            let i = n
+            while i > 0 {
+                i -= 1
+                layer_row(s, lk, i, mut v)
+            }
+            if n > 0 {
+                v.row("layer_ops", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                    v.button("dup", "Duplicate", .DuplicateLayer, op_btn(lk))
+                    v.button("split", "Split", .SplitLayer, op_btn(lk))
+                    v.button("up", "Raise", .MoveLayerUp, op_btn(lk))
+                    v.button("down", "Lower", .MoveLayerDown, op_btn(lk))
+                    v.button("del", "Delete", .DeleteLayer, danger_btn(lk))
+                })
+            }
+        })
+
+        inspector(s, lk, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Effects tab (Wave sharpness + Motion blur; no interpolation)
+// ---------------------------------------------------------------------------
+
+fn count_label(n: u64, word: str) -> str {
+    if n == 1 { "1 ${word}" } else { "${n} ${word}s" }
+}
+
+fn pct_text(x: f32) -> str {
+    "${(x * 100.0).round().to_i64()}%"
+}
+
+fn effects_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let base = scroll_style(mut v)
+    v.scroll("fx", base) { mut v =>
+        v.col("wave", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Wave Sharpness", title_style(lk))
+                v.text("sharp_label", core.format_sharpness_label(s.project.wave_sharpness), bone.Style { font_size: 12.0, weight: .Bold, color: lk.accent2 })
+            })
+            v.row("preview", bone.Style { height: 42.0, gap: 3.0, align: .End }, { mut v =>
+                let amp_raw = s.project.wave_amount
+                let amp = if amp_raw < 0.01 { 0.01 } else { amp_raw }
+                for k in 0..18u32 {
+                    let phase = k.to_f32() / 18.0
+                    let val = core.wave_value_at(s.project, phase * 2.0)
+                    let frac = core.clamp_f32(val / amp, 0.0, 1.0)
+                    v.space("bar_${k}", bone.Style {
+                        flex: 1.0, height: 4.0 + frac * 36.0, radius: 2.0
+                        background: lk.accent2.fade(0.35 + frac * 0.65)
+                    })
+                }
+            })
+            v.slider("sharp", (core.clamp_sharpness(s.project.wave_sharpness) + 1.0) * 0.5, lk.accent2, bone.Style { height: 30.0 }, { x => .SetSharp(x) })
+            v.text("sharp_hint", "Left of center softens the wave, right sharpens its peaks.", hint_style(lk))
+            v.row("amount_head", bone.Style { align: .Center }, { mut v =>
+                v.text("amount_title", "Amplitude", title_style(lk))
+                v.text("amount_label", pct_text(s.project.wave_amount), bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
+            })
+            v.slider("amount", s.project.wave_amount, lk.accent, bone.Style { height: 30.0 }, { x => .SetWaveAmount(x) })
+            v.row("speed_head", bone.Style { align: .Center }, { mut v =>
+                v.text("speed_title", "Speed", title_style(lk))
+                v.text("speed_label", "${std.text.fmt_f32_fixed(s.project.wave_speed, 2)}x", bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
+            })
+            v.slider("speed", (s.project.wave_speed - 0.25) / 3.75, lk.accent, bone.Style { height: 30.0 }, { x => .SetWaveSpeed(x) })
+            v.row("expand_row", bone.Style { align: .Center, gap: 10.0 }, { mut v =>
+                v.switch("expand", s.wave_expanded, lk.accent) { on => .SetExpand(on) }
+                v.text("expand_label", if s.wave_expanded { "Expanded overlay" } else { "Compact overlay" }, line_style(lk))
+                v.text("samples", "${core.wave_sample_count(s.project, s.wave_expanded)} samples", mono_style(lk, 12.0))
+            })
+        })
+
+        v.col("mblur", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Motion Blur", title_style(lk))
+                v.switch("blur_on", s.project.motion_shutter > 0.0, lk.accent) { on => .ToggleBlur(on) }
+            })
+            v.text("blur_state", if core.motion_blur_active(s.project) { "Active - ${core.motion_sample_count(s.project)} sub-frame samples" } else { "Off - set a shutter angle and more than one sample" }, line_style(lk))
+            v.row("shutter_head", bone.Style { align: .Center }, { mut v =>
+                v.text("shutter_title", "Shutter angle", title_style(lk))
+                v.text("shutter_label", "${s.project.motion_shutter.round().to_i64()} deg | ${std.text.fmt_f32_fixed(core.shutter_ms(s.project.motion_shutter, s.project.fps), 1)} ms", bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
+            })
+            v.slider("shutter", s.project.motion_shutter / 360.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetShutter(x) })
+            v.row("samples_head", bone.Style { align: .Center }, { mut v =>
+                v.text("samples_title", "Samples", title_style(lk))
+                v.text("samples_label", "${core.motion_sample_count(s.project)} sub-frames", bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
+            })
+            v.slider("msamples", (s.project.motion_samples.to_f32() - 1.0) / 63.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetSamples(x) })
+            v.text("blur_hint", "A 180 deg shutter at 30 fps blurs across 16.7 ms. Samples are accumulated around each frame time.", hint_style(lk))
+        })
+
+        v.button("fx_reset", "Reset effects", .ResetFx, action_btn(lk, true))
+        v.text("fx_note", "Effects are evaluated per frame from the timeline and saved with the project.", hint_style(lk))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export tab
+// ---------------------------------------------------------------------------
+
+fn mb_text(bytes: u64) -> str {
+    "${std.text.fmt_f32_fixed(bytes.to_f32() / 1048576.0, 1)} MB"
+}
+
+fn eta_text(job: core.ExportJob) -> str {
+    let ms = job.eta_ms()
+    if ms <= 0 { "Idle" } else { "ETA ${(ms + 999) / 1000}s" }
+}
+
+fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let base = scroll_style(mut v)
+    v.scroll("export", base) { mut v =>
+        v.col("presets", card_style(lk), { mut v =>
+            v.text("title", "EXPORT PRESET", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.row("preset_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                for pr in core.export_presets() {
+                    let active = pr.id == s.export_preset
+                    v.button("preset_${pr.id}", pr.label, .PickPreset(pr.id.clone()), chip_btn(lk, active))
+                }
+            })
+            let cur = core.preset_by_id(s.export_preset)
+            v.text("preset_info", "${cur.width}x${cur.height} | ${cur.fps.round().to_i64()} fps | ${cur.bitrate_kbps} kbps", line_style(lk))
+        })
+
+        let pct = s.export.progress()
+        let state_col = if s.export.state == .Done { lk.good } else if s.export.state == .Failed || s.export.state == .Cancelled { lk.bad } else if s.export.is_running() { lk.accent } else { lk.dim }
+        let fill_col = if s.export.state == .Done { lk.good } else if s.export.state == .Failed || s.export.state == .Cancelled { lk.bad } else { lk.accent }
+        v.col("job", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Render queue", title_style(lk))
+                v.text("state", core.ExportState.label(s.export.state), bone.Style { font_size: 11.0, weight: .Bold, color: state_col, background: state_col.fade(0.14), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
+            })
+            v.text("key_short", "Cache key ${core.short_key(s.export.cache_key)}", mono_style(lk, 12.0))
+            v.text("key_full", s.export.cache_key, mono_style(lk, 9.0))
+            v.row("bar", bone.Style { height: 10.0, radius: 5.0, background: lk.card2, overflow: .Hidden }, { mut v =>
+                if pct > 0 {
+                    v.space("bar_fill", bone.Style { flex: pct.to_f32(), height: 10.0, background: fill_col })
+                }
+                if pct < 100 {
+                    v.space("bar_rest", bone.Style { flex: (100 - pct).to_f32(), height: 10.0, background: lk.card2 })
+                }
+            })
+            v.row("meta", bone.Style { justify: .Between, align: .Center }, { mut v =>
+                v.text("progress", "${s.export.done_frames} / ${s.export.total_frames} frames | $pct%", bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
+                v.text("eta", eta_text(s.export), hint_style(lk))
+            })
+            v.text("message", s.export.message, line_style(lk))
+            v.row("actions", bone.Style { gap: 8.0, align: .Center }, { mut v =>
+                v.button("export_go", if s.export.state == .Done { "Export again" } else { "Export video" }, .StartExport, bone.Style {
+                    flex: 1.0, padding_x: 14.0, padding_y: 11.0, radius: 12.0, font_size: 14.0, weight: .Bold
+                    color: lk.on_accent, background: lk.accent, press_opacity: 0.7
+                })
+                v.button("export_cancel", "Cancel", .CancelExport, danger_btn(lk))
+            })
+        })
+
+        v.col("cache", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Render cache", title_style(lk))
+                v.text("cache_size", "${s.cache.entries.len()} entries | ${mb_text(s.cache.total_bytes())}", hint_style(lk))
+            })
+            if s.cache.entries.len() == 0 {
+                v.text("cache_empty", "No cached renders yet. Finished exports appear here for instant replay.", hint_style(lk))
+            }
+            let ci = s.cache.entries.len()
+            while ci > 0 {
+                ci -= 1
+                let e = s.cache.entries[ci].clone()
+                v.row("cache_${ci}", bone.Style { gap: 8.0, align: .Center, padding_y: 3.0 }, { mut v =>
+                    v.col("info", bone.Style { flex: 1.0, gap: 2.0 }, { mut v =>
+                        v.text("label", e.label, bone.Style { font_size: 13.0, weight: .Semibold, color: lk.ink })
+                        v.text("key", "${core.short_key(e.key)} | ${mb_text(e.size_bytes)}", mono_style(lk, 11.0))
+                    })
+                    v.button("remove", "Remove", .RemoveCache(e.key.clone()), micro_btn(lk, false))
+                })
+            }
+            v.button("cache_clear", "Clear cache", .ClearCache, action_btn(lk, s.cache.entries.len() > 0))
+        })
+
+        v.text("export_note", "Cache keys hash the project, preset and renderer version, so scrubbing or selecting layers never invalidates a render.", hint_style(lk))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripts tab
+// ---------------------------------------------------------------------------
+
+fn script_card(sc: core.ScriptInfo, lk: Look, mut v: bone.View<Msg>) {
+    v.col("script_${sc.id}", card_style(lk), { mut v =>
+        v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+            v.text("name", sc.name, title_style(lk))
+            v.text("meta", "${sc.author} | v${sc.version}", hint_style(lk))
+        })
+        v.text("desc", sc.description, line_style(lk))
+        v.button("run", "Run on selected layer", .RunScript(sc.id.clone()), primary_btn(lk))
+    })
+}
+
+fn scripts_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let base = scroll_style(mut v)
+    v.scroll("scripts", base) { mut v =>
+        v.col("engine", card_style(lk), { mut v =>
+            v.text("title", "SCRIPT ENGINE", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.row("budget_row", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("budget_title", "Instruction budget", title_style(lk))
+                v.text("budget", "${s.budget.remaining} left", bone.Style { font_size: 12.0, weight: .Bold, color: lk.accent, tabular: true })
+            })
+            v.text("status", s.script_status, bone.Style { font_size: 12.0, color: lk.ink })
+            v.text("aborts", "Aborts: ${s.budget.aborts} | Limit per run: ${core.SCRIPT_MAX_INSTRUCTIONS}", hint_style(lk))
+            v.row("actions", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.button("budget_reset", "Reset budget", .ResetBudget, op_btn(lk))
+                v.button("run_cancel", "Cancel run", .CancelRun, op_btn(lk))
+            })
+        })
+        for sc in core.builtin_scripts() {
+            script_card(sc, lk, mut v)
+        }
+        v.col("output", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Output", title_style(lk))
+                v.button("log_clear", "Clear log", .ClearLog, op_btn(lk))
+            })
+            if s.script_log.len() == 0 {
+                v.text("log_empty", "Run a script to see its keyframe log.", hint_style(lk))
+            }
+            for i in 0..s.script_log.len() {
+                v.text("log_${i}", s.script_log[i], bone.Style { font_size: 12.0, color: lk.ink, font: .Mono })
+            }
+        })
+        v.text("scripts_note", "Built-in scripts run through a sandboxed interpreter with a 150M instruction budget and cooperative cancellation.", hint_style(lk))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account and settings tab
+// ---------------------------------------------------------------------------
+
+fn uid_text(uid: str) -> str {
+    if uid.len() == 0 { "(none)" } else { uid.clone() }
+}
+
+fn account_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
+    let base = scroll_style(mut v)
+    let gate = s.policy.gate()
+    let gate_lab = core.GateState.label(gate)
+    let gate_col = match gate {
+        .Verified => lk.good
+        .RestrictedLock => lk.bad
+        .LinkRequired => lk.warn
+        .RefreshRequired => lk.warn
+        .Checking => lk.dim
+    }
+    let exp_ok = s.policy.feature_allowed("export")
+    let scr_ok = s.policy.feature_allowed("scripts")
+    let exp_col = if exp_ok { lk.good } else { lk.bad }
+    let scr_col = if scr_ok { lk.good } else { lk.bad }
+    let theme_label = if s.settings.theme == "light" { "Theme: Light" } else { "Theme: Dark" }
+    let move_label = if s.settings.move_style == "transform" { "Motion: Transform" } else { "Motion: Tsuki" }
+    v.scroll("account", base) { mut v =>
+        v.col("gate_card", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Account gate", title_style(lk))
+                v.text("gate_state", gate_lab, bone.Style { font_size: 11.0, weight: .Bold, color: gate_col, background: gate_col.fade(0.14), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
+            })
+            v.text("gate_detail", s.policy.display_message("No account policy loaded."), bone.Style { font_size: 13.0, color: lk.ink })
+            v.text("gate_uid", "uid ${uid_text(s.policy.uid)} | status ${s.policy.account_status}", hint_style(lk))
+            v.row("features", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.text("feat_export", if exp_ok { "Export: allowed" } else { "Export: blocked" }, bone.Style { font_size: 11.0, weight: .Semibold, color: exp_col, background: exp_col.fade(0.12), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
+                v.text("feat_scripts", if scr_ok { "Scripts: allowed" } else { "Scripts: blocked" }, bone.Style { font_size: 11.0, weight: .Semibold, color: scr_col, background: scr_col.fade(0.12), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
+            })
+            v.text("policy_status", s.policy_status, bone.Style { font_size: 12.0, color: lk.accent })
+        })
+
+        v.col("policy_edit", card_style(lk), { mut v =>
+            v.text("title", "POLICY JSON", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.field("policy_json", s.policy_text, bone.Field { placeholder: "Paste account policy JSON from the worker", multiline: true, autocorrect: false, capitalize: .None }, field_style(lk)) { move t => .PolicyText(move t) }
+            v.row("actions", bone.Style { gap: 6.0, align: .Center }, { mut v =>
+                v.button("policy_apply", "Apply policy", .ApplyPolicy, primary_btn(lk))
+                v.button("policy_clear", "Clear", .ClearPolicy, op_btn(lk))
+            })
+            v.text("policy_fmt", "Fields: uid, accountStatus, telegramLinked, restrictedFeatures, customMessage, verificationRequired, suspensionExpiresAt, policyTtlSec.", hint_style(lk))
+        })
+
+        v.col("demos", card_style(lk), { mut v =>
+            v.text("title", "DEMO POLICIES", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.row("demo_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.button("demo_active", "Active", .DemoPolicy(0), op_btn(lk))
+                v.button("demo_suspended", "Suspended", .DemoPolicy(1), op_btn(lk))
+                v.button("demo_banned", "Banned", .DemoPolicy(2), op_btn(lk))
+                v.button("demo_link", "Link required", .DemoPolicy(3), op_btn(lk))
+                v.button("demo_refresh", "Refresh required", .DemoPolicy(4), op_btn(lk))
+                v.button("demo_offline", "Offline local", .DemoPolicy(5), op_btn(lk))
+                v.button("demo_limited", "Export limited", .DemoPolicy(6), op_btn(lk))
+            })
+            v.text("demo_note", "Demo policies exercise the same gate logic used for real worker responses.", hint_style(lk))
+        })
+
+        v.col("settings", card_style(lk), { mut v =>
+            v.text("title", "PREFERENCES", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.row("pref_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.button("theme", theme_label, .ToggleTheme, op_btn(lk))
+                v.button("move_style", move_label, .ToggleMoveStyle, op_btn(lk))
+                v.button("save_proj", "Save project", .SaveProject, op_btn(lk))
+                v.button("load_proj", "Load project", .LoadProject, op_btn(lk))
+            })
+            v.text("notice", s.notice, bone.Style { font_size: 12.0, color: lk.accent })
+            v.text("pref_note", "Projects are stored as JSON on this device. Tsuki ${core.APP_VERSION} (${core.APP_BUILD}) - pure Blood, Bone Native UI.", hint_style(lk))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound (silent app)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Sound {}
+pub fn Sound.new() -> Sound { Sound {} }
+pub fn Sound.step(mut s: Sound, knobs: [f32; 64]) -> (f32, f32) { (0.0, 0.0) }

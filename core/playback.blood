@@ -1,0 +1,120 @@
+/// Playback transport, frame stepping and the frame-jog mode from FrameStepManager / SkipButtonClick.
+namespace core
+
+pub const JOG_DEBOUNCE_MS: i64 = 30
+pub const SKIP_SECONDS: f32 = 1.0
+
+/// Transport state owned by the editor screen.
+@derive(Copy)
+pub struct Transport {
+    pub playing: bool = false
+    pub loop_on: bool = true
+    pub rate: f32 = 1.0
+    /// Frame-step jog mode (FrameStepManager.VjuiSz15). Long-press toggles it.
+    pub jog: bool = false
+    pub last_click_ms: i64 = -100000
+    pub last_jog_ms: i64 = -100000
+    /// True while the user drags the scrub slider; tick() does not advance the playhead then.
+    pub scrubbing: bool = false
+    pub paused_by_scrub: bool = false
+}
+
+pub fn Transport.new() -> Transport { Transport {} }
+
+/// FrameStepManager.onButtonClick debounce: presses closer than 30 ms are dropped.
+pub fn Transport.click_allowed(tr: Transport, now_ms: i64) -> bool {
+    now_ms - tr.last_click_ms >= JOG_DEBOUNCE_MS
+}
+
+pub fn Transport.play(mut tr: Transport, mut p: Project) {
+    // Restart from the top when playback stopped at the very end.
+    if p.playhead >= p.duration - 0.0001 && !tr.loop_on { p.playhead = 0.0 }
+    tr.playing = true
+    tr.scrubbing = false
+}
+
+pub fn Transport.pause(mut tr: Transport) {
+    tr.playing = false
+}
+
+pub fn Transport.toggle(mut tr: Transport, mut p: Project) {
+    if tr.playing { tr.pause() } else { tr.play(mut p) }
+}
+
+/// PlaybackScrubHelper.pauseOnSeek: pressing the scrubber pauses playback before seeking.
+pub fn Transport.scrub_begin(mut tr: Transport, mut p: Project, t: f32) {
+    if tr.playing {
+        tr.playing = false
+        tr.paused_by_scrub = true
+    }
+    tr.scrubbing = true
+    p.set_playhead(t)
+}
+
+pub fn Transport.scrub_move(mut tr: Transport, mut p: Project, t: f32) {
+    if !tr.scrubbing { tr.scrubbing = true }
+    p.set_playhead(t)
+}
+
+pub fn Transport.scrub_end(mut tr: Transport) {
+    tr.scrubbing = false
+    tr.paused_by_scrub = false
+}
+
+/// Long-press on either skip button: toggles frame-step jog mode. Returns the new mode.
+pub fn Transport.toggle_jog(mut tr: Transport) -> bool {
+    tr.jog = !tr.jog
+    tr.jog
+}
+
+/// Advances playback by `dt` seconds. Loops at the end when looping is enabled, otherwise stops on the last frame.
+pub fn Transport.tick(mut tr: Transport, mut p: Project, dt: f32) {
+    if !tr.playing || tr.scrubbing || dt <= 0.0 { return }
+    let rate = if tr.rate < 0.01 { 0.01 } else if tr.rate > 8.0 { 8.0 } else { tr.rate }
+    let mut_t = p.playhead + dt * rate
+    let dur = if p.duration < 0.01 { 0.01 } else { p.duration }
+    if mut_t >= dur {
+        if tr.loop_on {
+            let wrapped = mut_t
+            let guard: i64 = 0
+            while wrapped >= dur && guard < 10000 {
+                wrapped -= dur
+                guard += 1
+            }
+            p.playhead = if wrapped < 0.0 { 0.0 } else if wrapped > dur { 0.0 } else { wrapped }
+        } else {
+            p.playhead = dur
+            tr.playing = false
+        }
+        return
+    }
+    p.playhead = mut_t
+}
+
+/// Jog-mode skip: steps exactly one frame, clamped to the timeline. Returns false when debounced.
+pub fn Transport.skip_click(mut tr: Transport, mut p: Project, now_ms: i64, forward: bool) -> bool {
+    if !tr.click_allowed(now_ms) { return false }
+    tr.last_click_ms = now_ms
+    if tr.jog {
+        let d: i64 = if forward { 1 } else { -1 }
+        let _ = p.step_playhead(d)
+        return true
+    }
+    // Normal mode: the skip buttons seek by one second.
+    let target = p.playhead + if forward { SKIP_SECONDS } else { 0.0 - SKIP_SECONDS }
+    p.set_playhead(target)
+    true
+}
+
+/// Sets the playhead to an exact frame index (clamped to 0..total_frames).
+pub fn goto_frame(mut p: Project, frame: i64) {
+    let total = p.total_frames().to_i64()
+    let f = if frame < 0 { 0 } else if frame > total { total } else { frame }
+    let fps = if p.fps < 1.0 { 1.0 } else { p.fps }
+    p.set_playhead(f.to_f32() / fps)
+}
+
+/// Human readable mode banner used by the UI after a long press.
+pub fn jog_banner(on: bool) -> str {
+    if on { "Frame-Step Jog Mode: ON" } else { "Frame-Step Jog Mode: OFF" }
+}

@@ -1,0 +1,627 @@
+﻿namespace app
+
+// UI test suite for Tsuki on Bone Native. Every test drives the real update loop
+// through bone.Test, so taps, sliders, switches, fields, timers and storage replies
+// go through the same messages the phone sends.
+
+test "editor: opens with the demo project and all five tabs" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "3 layers | 29 keys"
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:01:06"
+    assert t.text("nav/app/ui/edit/hero/preview/caption") == "Moon Clip (visible) - coverage 100% at 1.20s"
+    assert t.has("nav/app/ui/edit/hero/transport/play")
+    assert t.text("nav/app/ui/edit/hero/transport/play") == "Play"
+    assert t.text("nav/app/ui/edit/hero/transport/back") == "-1s"
+    assert t.text("nav/app/ui/edit/hero/transport/fwd") == "+1s"
+    assert t.text("nav/app/ui/edit/hero/transport/loop") == "Loop"
+    assert t.text("nav/app/ui/edit/hero/jog_banner") == "Frame-Step Jog Mode: OFF"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Welcome to Tsuki"
+    // Layers are listed top-most first, with the selected clip highlighted.
+    assert t.text("nav/app/ui/edit/layers/layer_3/top/name") == "Moon Clip"
+    assert t.text("nav/app/ui/edit/layers/layer_3/top/kind") == "Video"
+    assert t.text("nav/app/ui/edit/layers/layer_3/top/vis") == "Shown"
+    assert t.text("nav/app/ui/edit/layers/layer_3/top/lock") == "Free"
+    assert t.text("nav/app/ui/edit/layers/layer_2/top/name") == "Title - Tsuki"
+    assert t.text("nav/app/ui/edit/layers/layer_1/top/name") == "Night Gradient"
+    assert t.text("nav/app/ui/edit/layers/layer_1/top/kind") == "Adjust"
+    assert t.text("nav/app/ui/edit/layers/layer_1/meta") == "0.00-10.00s | opacity 100% | 1.00x | coverage 100%"
+    // Inspector reflects the selected layer and the playhead.
+    assert t.text("nav/app/ui/edit/insp/head/title") == "Keyframes - Moon Clip"
+    assert t.text("nav/app/ui/edit/insp/kp_0/label") == "Opacity"
+    assert t.text("nav/app/ui/edit/insp/kp_0/value") == "100%"
+    assert t.text("nav/app/ui/edit/insp/kp_0/count") == "3 keys"
+    assert t.text("nav/app/ui/edit/insp/kp_0/key") == "Key"
+    assert t.text("nav/app/ui/edit/insp/kp_3/label") == "Scale"
+    assert t.text("nav/app/ui/edit/insp/kp_3/count") == "3 keys"
+    assert t.text("nav/app/ui/edit/insp/kp_4/label") == "Rotation"
+    assert t.text("nav/app/ui/edit/insp/lock_hint") == "Key adds or removes a keyframe at the playhead."
+    // Every tab button exists and switches the visible screen.
+    assert t.text("nav/app/ui/tabs/t0") == "Editor"
+    assert t.text("nav/app/ui/tabs/t1") == "FX"
+    assert t.text("nav/app/ui/tabs/t2") == "Export"
+    assert t.text("nav/app/ui/tabs/t3") == "Scripts"
+    assert t.text("nav/app/ui/tabs/t4") == "Account"
+    t.tap("nav/app/ui/tabs/t1")
+    assert t.app.state.tab == 1
+    assert t.has("nav/app/ui/fx/wave/head/sharp_label")
+    assert !t.has("nav/app/ui/edit/hero/head/name")
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.has("nav/app/ui/export/job/head/state")
+    t.tap("nav/app/ui/tabs/t3")
+    assert t.has("nav/app/ui/scripts/engine/status")
+    t.tap("nav/app/ui/tabs/t4")
+    assert t.has("nav/app/ui/account/gate_card/head/gate_state")
+    t.tap("nav/app/ui/tabs/t0")
+    assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
+}
+
+test "editor: transport plays, pauses, scrubs, skips with debounce and jogs frames" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    // Play advances through the timer.
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    assert t.app.state.transport.playing == true
+    assert t.text("nav/app/ui/edit/hero/transport/play") == "Pause"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Playing"
+    t.wait(500.0)
+    assert t.app.state.project.playhead > 1.5 && t.app.state.project.playhead < 1.8
+    // Pause freezes the playhead.
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    assert t.app.state.transport.playing == false
+    let held = t.app.state.project.playhead
+    t.wait(200.0)
+    assert t.app.state.project.playhead == held
+    // Skip buttons jump one second, and a second press within 30 ms is dropped.
+    t.wait(50.0)
+    let p0 = t.app.state.project.playhead
+    t.tap("nav/app/ui/edit/hero/transport/fwd")
+    assert t.app.state.project.playhead == p0 + 1.0
+    assert t.text("nav/app/ui/edit/hero/notice") == "Skipped forward 1s"
+    t.tap("nav/app/ui/edit/hero/transport/back")
+    assert t.app.state.project.playhead == p0 + 1.0
+    t.wait(50.0)
+    t.tap("nav/app/ui/edit/hero/transport/back")
+    assert t.app.state.project.playhead == p0
+    assert t.text("nav/app/ui/edit/hero/notice") == "Skipped back 1s"
+    // Jog mode steps single frames.
+    t.tap("nav/app/ui/edit/hero/transport/jog")
+    assert t.app.state.transport.jog == true
+    assert t.text("nav/app/ui/edit/hero/jog_banner") == "Frame-Step Jog Mode: ON"
+    assert t.text("nav/app/ui/edit/hero/transport/fwd") == "+1f"
+    assert t.text("nav/app/ui/edit/hero/transport/back") == "-1f"
+    t.wait(50.0)
+    t.slide("nav/app/ui/edit/hero/scrub", 0.4)
+    assert t.app.state.project.playhead == 4.0
+    t.wait(50.0)
+    t.tap("nav/app/ui/edit/hero/transport/fwd")
+    let delta = t.app.state.project.playhead - 4.0
+    assert delta > 0.033 && delta < 0.034
+    assert t.text("nav/app/ui/edit/hero/notice") == "Step +1 frame"
+    t.wait(50.0)
+    t.tap("nav/app/ui/edit/hero/transport/back")
+    assert t.app.state.project.playhead == 4.0
+    // Loop toggles.
+    assert t.app.state.transport.loop_on == true
+    t.tap("nav/app/ui/edit/hero/transport/loop")
+    assert t.app.state.transport.loop_on == false
+    assert t.text("nav/app/ui/edit/hero/transport/loop") == "Once"
+    t.tap("nav/app/ui/edit/hero/transport/loop")
+    assert t.app.state.transport.loop_on == true
+    // Scrubbing moves the playhead and updates the timecode.
+    t.slide("nav/app/ui/edit/hero/scrub", 0.5)
+    let mid = t.app.state.project.playhead
+    assert mid > 4.99 && mid < 5.01
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:05:00"
+    // Starting a scrub during playback pauses it.
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    t.wait(100.0)
+    assert t.app.state.transport.playing == true
+    t.slide("nav/app/ui/edit/hero/scrub", 0.25)
+    assert t.app.state.transport.playing == false
+    assert t.app.state.project.playhead > 2.49 && t.app.state.project.playhead < 2.51
+    assert t.text("nav/app/ui/edit/hero/notice") == "Paused for scrub"
+    // Looping playback wraps around at the end of the timeline.
+    t.slide("nav/app/ui/edit/hero/scrub", 0.95)
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    t.wait(1000.0)
+    assert t.app.state.transport.playing == true
+    assert t.app.state.project.playhead < 3.0
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    assert t.app.state.transport.playing == false
+    // Turning looping off stops playback at the end.
+    t.tap("nav/app/ui/edit/hero/transport/loop")
+    t.slide("nav/app/ui/edit/hero/scrub", 0.98)
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    t.wait(1000.0)
+    assert t.app.state.transport.playing == false
+    assert t.app.state.project.playhead == 10.0
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:10:00"
+}
+
+test "editor: adds, selects, duplicates, splits and deletes layers with undo and redo" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/edit/add_row/add_text")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "4 layers | 34 keys"
+    assert t.text("nav/app/ui/edit/layers/layer_4/top/name") == "Text 4"
+    assert t.text("nav/app/ui/edit/layers/layer_4/top/kind") == "Text"
+    assert t.text("nav/app/ui/edit/insp/head/title") == "Keyframes - Text 4"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Added Text 4"
+    assert t.app.state.project.selected == 4
+    // Undo and redo walk the history stack.
+    t.tap("nav/app/ui/edit/layers/layers_head/undo")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "3 layers | 29 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Undid last edit"
+    assert !t.has("nav/app/ui/edit/layers/layer_4")
+    t.tap("nav/app/ui/edit/layers/layers_head/undo")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Nothing to undo"
+    t.tap("nav/app/ui/edit/layers/layers_head/redo")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "4 layers | 34 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Redid edit"
+    // Selecting a layer row updates the inspector.
+    t.tap("nav/app/ui/edit/layers/layer_2")
+    assert t.app.state.project.selected == 2
+    assert t.text("nav/app/ui/edit/hero/notice") == "Selected Title - Tsuki"
+    assert t.text("nav/app/ui/edit/insp/head/title") == "Keyframes - Title - Tsuki"
+    assert t.text("nav/app/ui/edit/insp/kp_0/count") == "4 keys"
+    // Duplicate copies the layer and all of its keyframes.
+    t.tap("nav/app/ui/edit/layers/layer_ops/dup")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "5 layers | 46 keys"
+    assert t.text("nav/app/ui/edit/layers/layer_5/top/name") == "Title - Tsuki copy"
+    assert t.app.state.project.selected == 5
+    // Delete.
+    t.tap("nav/app/ui/edit/layers/layer_ops/del")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "4 layers | 34 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Deleted Title - Tsuki copy"
+    assert !t.has("nav/app/ui/edit/layers/layer_5")
+    // Split the clip at the playhead (1.2 s). Each cut track gets a boundary key on both halves.
+    t.tap("nav/app/ui/edit/layers/layer_3")
+    t.tap("nav/app/ui/edit/layers/layer_ops/split")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "5 layers | 44 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Split Moon Clip at 1.20s"
+    assert t.text("nav/app/ui/edit/layers/layer_6/top/name") == "Moon Clip B"
+    assert t.text("nav/app/ui/edit/layers/layer_3/meta").starts_with("0.00-1.20s")
+    assert t.text("nav/app/ui/edit/layers/layer_6/meta").starts_with("1.20-8.00s")
+    // Splitting again at the very start is refused.
+    t.slide("nav/app/ui/edit/hero/scrub", 0.0)
+    t.tap("nav/app/ui/edit/layers/layer_3")
+    t.tap("nav/app/ui/edit/layers/layer_ops/split")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Move the playhead inside the layer to split"
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "5 layers | 44 keys"
+    // Reorder: the background is at the bottom and cannot go lower.
+    t.tap("nav/app/ui/edit/layers/layer_1")
+    t.tap("nav/app/ui/edit/layers/layer_ops/down")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Already at the bottom"
+    t.tap("nav/app/ui/edit/layers/layer_ops/up")
+    assert t.app.state.project.layers[1].id == 1
+    assert t.text("nav/app/ui/edit/hero/notice") == "Raised layer"
+    t.tap("nav/app/ui/edit/layers/layer_ops/down")
+    assert t.app.state.project.layers[0].id == 1
+    // Visibility and lock from the layer row.
+    t.tap("nav/app/ui/edit/layers/layer_1/top/vis")
+    assert t.text("nav/app/ui/edit/layers/layer_1/top/vis") == "Hidden"
+    assert t.app.state.project.layers[0].visible == false
+    t.tap("nav/app/ui/edit/layers/layer_1/top/vis")
+    assert t.text("nav/app/ui/edit/layers/layer_1/top/vis") == "Shown"
+    t.tap("nav/app/ui/edit/layers/layer_1/top/lock")
+    assert t.text("nav/app/ui/edit/layers/layer_1/top/lock") == "Locked"
+    assert t.app.state.project.layers[0].locked == true
+    // Every layer kind can be added.
+    t.tap("nav/app/ui/edit/add_row/add_video")
+    t.tap("nav/app/ui/edit/add_row/add_image")
+    t.tap("nav/app/ui/edit/add_row/add_audio")
+    t.tap("nav/app/ui/edit/add_row/add_adjust")
+    t.tap("nav/app/ui/edit/add_row/add_null")
+    assert t.text("nav/app/ui/edit/hero/head/stats").starts_with("10 layers")
+}
+
+test "editor: keyframes toggle from the inspector and locked layers refuse edits" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    let keys0 = t.app.state.project.key_count()
+    assert keys0 == 29
+    // Scale of Moon Clip has keys at 0, 4 and 8 s; 1.2 s is between keys.
+    t.tap("nav/app/ui/edit/insp/kp_3/key")
+    assert t.app.state.project.key_count() == 30
+    assert t.text("nav/app/ui/edit/insp/kp_3/count") == "4 keys"
+    assert t.text("nav/app/ui/edit/insp/kp_3/key") == "Unkey"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Scale key added"
+    // Tapping again removes the key at the playhead.
+    t.tap("nav/app/ui/edit/insp/kp_3/key")
+    assert t.app.state.project.key_count() == 29
+    assert t.text("nav/app/ui/edit/insp/kp_3/key") == "Key"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Scale key removed"
+    // A locked layer refuses keyframe edits.
+    t.tap("nav/app/ui/edit/layers/layer_3/top/lock")
+    t.tap("nav/app/ui/edit/insp/kp_3/key")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Layer is locked"
+    assert t.text("nav/app/ui/edit/insp/lock_hint") == "Layer is locked - unlock it to edit keyframes."
+    assert t.app.state.project.key_count() == 29
+    // Unlock, move the playhead onto the key at 4 s and remove it there.
+    t.tap("nav/app/ui/edit/layers/layer_3/top/lock")
+    t.slide("nav/app/ui/edit/hero/scrub", 0.4)
+    assert t.app.state.project.playhead == 4.0
+    assert t.text("nav/app/ui/edit/insp/kp_3/key") == "Unkey"
+    t.tap("nav/app/ui/edit/insp/kp_3/key")
+    assert t.app.state.project.key_count() == 28
+    assert t.text("nav/app/ui/edit/insp/kp_3/count") == "2 keys"
+    // Deleting every layer shows the empty state instead of crashing.
+    t.tap("nav/app/ui/edit/layers/layer_ops/del")
+    t.tap("nav/app/ui/edit/layers/layer_ops/del")
+    t.tap("nav/app/ui/edit/layers/layer_ops/del")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "0 layers | 0 keys"
+    assert t.has("nav/app/ui/edit/layers/no_layers")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Deleted Night Gradient"
+    assert t.app.state.project.selected == 0
+    assert !t.has("nav/app/ui/edit/insp")
+    assert t.has("nav/app/ui/edit/add_row/add_text")
+    // Adding a layer to the empty project restores the inspector.
+    t.tap("nav/app/ui/edit/add_row/add_video")
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "1 layer | 5 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Added Video 1"
+    assert t.text("nav/app/ui/edit/insp/head/title") == "Keyframes - Video 1"
+}
+
+test "fx: wave sharpness sliders, sample count and motion blur math update live" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/tabs/t1")
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +35%"
+    assert t.text("nav/app/ui/fx/wave/amount_head/amount_label") == "50%"
+    assert t.text("nav/app/ui/fx/wave/speed_head/speed_label") == "1.00x"
+    assert t.text("nav/app/ui/fx/wave/expand_row/samples") == "48 samples"
+    assert t.text("nav/app/ui/fx/wave/expand_row/expand_label") == "Compact overlay"
+    assert t.text("nav/app/ui/fx/mblur/blur_state") == "Active - 8 sub-frame samples"
+    assert t.text("nav/app/ui/fx/mblur/shutter_head/shutter_label") == "120 deg | 11.1 ms"
+    assert t.text("nav/app/ui/fx/mblur/samples_head/samples_label") == "8 sub-frames"
+    // Wave sharpness: slider 0..1 maps to sharpness -1..1 in 5% steps.
+    t.slide("nav/app/ui/fx/wave/sharp", 0.9)
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +80%"
+    assert t.app.state.project.wave_sharpness == 0.8
+    t.slide("nav/app/ui/fx/wave/sharp", 0.0)
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  -100%"
+    assert t.app.state.project.wave_sharpness == -1.0
+    t.slide("nav/app/ui/fx/wave/sharp", 0.5)
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  0%"
+    // Expanded overlay only raises the sample count while sharpness is non-zero.
+    t.flip("nav/app/ui/fx/wave/expand_row/expand", true)
+    assert t.text("nav/app/ui/fx/wave/expand_row/samples") == "48 samples"
+    assert t.text("nav/app/ui/fx/wave/expand_row/expand_label") == "Expanded overlay"
+    t.slide("nav/app/ui/fx/wave/sharp", 0.75)
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +50%"
+    assert t.text("nav/app/ui/fx/wave/expand_row/samples") == "240 samples"
+    t.flip("nav/app/ui/fx/wave/expand_row/expand", false)
+    assert t.text("nav/app/ui/fx/wave/expand_row/samples") == "48 samples"
+    // Amplitude and speed.
+    t.slide("nav/app/ui/fx/wave/amount", 0.75)
+    assert t.text("nav/app/ui/fx/wave/amount_head/amount_label") == "75%"
+    assert t.app.state.project.wave_amount == 0.75
+    t.slide("nav/app/ui/fx/wave/speed", 1.0)
+    assert t.text("nav/app/ui/fx/wave/speed_head/speed_label") == "4.00x"
+    t.slide("nav/app/ui/fx/wave/speed", 0.0)
+    assert t.text("nav/app/ui/fx/wave/speed_head/speed_label") == "0.25x"
+    // Motion blur: shutter angle rounds to 5 degree steps.
+    t.slide("nav/app/ui/fx/mblur/shutter", 0.5)
+    assert t.text("nav/app/ui/fx/mblur/shutter_head/shutter_label") == "180 deg | 16.7 ms"
+    assert t.app.state.project.motion_shutter == 180.0
+    t.slide("nav/app/ui/fx/mblur/shutter", 1.0)
+    assert t.text("nav/app/ui/fx/mblur/shutter_head/shutter_label") == "360 deg | 33.3 ms"
+    // A single sample disables accumulation even with a shutter angle set.
+    t.slide("nav/app/ui/fx/mblur/msamples", 0.0)
+    assert t.text("nav/app/ui/fx/mblur/samples_head/samples_label") == "1 sub-frames"
+    assert t.text("nav/app/ui/fx/mblur/blur_state") == "Off - set a shutter angle and more than one sample"
+    t.slide("nav/app/ui/fx/mblur/msamples", 1.0)
+    assert t.text("nav/app/ui/fx/mblur/samples_head/samples_label") == "64 sub-frames"
+    assert t.text("nav/app/ui/fx/mblur/blur_state") == "Active - 64 sub-frame samples"
+    // The switch zeroes the shutter and restores 180 degrees when turned back on.
+    t.flip("nav/app/ui/fx/mblur/head/blur_on", false)
+    assert t.app.state.project.motion_shutter == 0.0
+    assert t.text("nav/app/ui/fx/mblur/blur_state").starts_with("Off")
+    t.flip("nav/app/ui/fx/mblur/head/blur_on", true)
+    assert t.app.state.project.motion_shutter == 180.0
+    assert t.text("nav/app/ui/fx/mblur/blur_state").starts_with("Active")
+    // Reset restores the defaults.
+    t.tap("nav/app/ui/fx/fx_reset")
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  0%"
+    assert t.text("nav/app/ui/fx/wave/amount_head/amount_label") == "40%"
+    assert t.text("nav/app/ui/fx/wave/speed_head/speed_label") == "1.00x"
+    assert t.text("nav/app/ui/fx/mblur/blur_state").starts_with("Off")
+    assert t.text("nav/app/ui/fx/mblur/samples_head/samples_label") == "8 sub-frames"
+}
+
+test "export: renders, caches, serves hits, cancels and clears" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 30 fps | 12000 kbps"
+    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
+    let key0 = t.text("nav/app/ui/export/job/key_full")
+    assert key0.len() == 64
+    assert t.text("nav/app/ui/export/job/key_short") == "Cache key ${key0[0..12]}"
+    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 300 frames | 0%"
+    assert t.text("nav/app/ui/export/job/message") == "Ready to export"
+    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
+    assert t.has("nav/app/ui/export/cache/cache_empty")
+    // Start a render: Preparing, then Rendering as the timer ticks.
+    t.tap("nav/app/ui/export/job/actions/export_go")
+    assert t.text("nav/app/ui/export/job/head/state") == "Preparing"
+    assert t.text("nav/app/ui/export/job/message") == "Preparing render"
+    assert t.app.state.cache.misses == 1
+    t.wait(100.0)
+    assert t.text("nav/app/ui/export/job/head/state") == "Rendering"
+    assert t.text("nav/app/ui/export/job/meta/progress") == "60 / 300 frames | 20%"
+    assert t.text("nav/app/ui/export/job/meta/eta") == "ETA 1s"
+    assert t.text("nav/app/ui/export/job/message") == "Rendering frame 60 / 300"
+    t.wait(500.0)
+    assert t.text("nav/app/ui/export/job/head/state") == "Done"
+    assert t.text("nav/app/ui/export/job/meta/progress") == "300 / 300 frames | 100%"
+    assert t.text("nav/app/ui/export/job/message") == "Export complete"
+    assert t.text("nav/app/ui/export/cache/head/cache_size").starts_with("1 entries")
+    assert !t.has("nav/app/ui/export/cache/cache_empty")
+    assert t.text("nav/app/ui/export/cache/cache_0/info/label") == core.preset_by_id("1080p30").label
+    assert t.text("nav/app/ui/export/cache/cache_0/info/key").starts_with("${key0[0..12]} | ")
+    assert t.app.state.cache.entries[0].size_bytes > 0
+    // A second export of the unchanged project is served from cache instantly.
+    t.tap("nav/app/ui/export/job/actions/export_go")
+    assert t.text("nav/app/ui/export/job/head/state") == "Done"
+    assert t.text("nav/app/ui/export/job/message") == "Served from cache"
+    assert t.app.state.cache.hits == 1
+    assert t.app.state.export.used_cache == true
+    assert t.app.state.cache.entries.len() == 1
+    // Removing the cache entry forces a real render again.
+    t.tap("nav/app/ui/export/cache/cache_0/remove")
+    assert t.has("nav/app/ui/export/cache/cache_empty")
+    t.tap("nav/app/ui/export/job/actions/export_go")
+    assert t.text("nav/app/ui/export/job/head/state") == "Preparing"
+    assert t.app.state.cache.misses == 2
+    t.wait(600.0)
+    assert t.text("nav/app/ui/export/job/head/state") == "Done"
+    assert t.app.state.cache.entries.len() == 1
+    // Picking another preset recomputes the key and frame count.
+    t.tap("nav/app/ui/export/presets/preset_row/preset_4k30")
+    assert t.text("nav/app/ui/export/presets/preset_info") == "3840x2160 | 30 fps | 45000 kbps"
+    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
+    let key4k = t.text("nav/app/ui/export/job/key_full")
+    assert key4k != key0
+    assert key4k.len() == 64
+    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 300 frames | 0%"
+    // Cancel stops a running render and freezes its progress.
+    t.tap("nav/app/ui/export/job/actions/export_go")
+    t.tap("nav/app/ui/export/job/actions/export_cancel")
+    assert t.text("nav/app/ui/export/job/head/state") == "Cancelled"
+    assert t.text("nav/app/ui/export/job/message") == "Export cancelled"
+    let frozen = t.app.state.export.done_frames
+    t.wait(500.0)
+    assert t.text("nav/app/ui/export/job/head/state") == "Cancelled"
+    assert t.app.state.export.done_frames == frozen
+    // Clearing the cache empties the list.
+    t.tap("nav/app/ui/export/cache/cache_clear")
+    assert t.has("nav/app/ui/export/cache/cache_empty")
+    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
+    // Editing the project produces a different key and resets the job.
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/add_row/add_text")
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
+    let key_edit = t.text("nav/app/ui/export/job/key_full")
+    assert key_edit != key4k
+    assert key_edit != key0
+    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
+    // 60 fps preset doubles the frame count for the same 10 s timeline.
+    t.tap("nav/app/ui/export/presets/preset_row/preset_1080p60")
+    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 600 frames | 0%"
+    assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 60 fps | 18000 kbps"
+}
+
+test "scripts: built-ins write keys, log, respect budget cancel and undo" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/tabs/t3")
+    assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
+    assert t.text("nav/app/ui/scripts/engine/status") == "Pick a script to run on the selected layer"
+    assert t.text("nav/app/ui/scripts/engine/aborts") == "Aborts: 0 | Limit per run: 150000000"
+    assert t.text("nav/app/ui/scripts/script_push_in/head/name") == "Push In"
+    assert t.text("nav/app/ui/scripts/script_push_in/head/meta") == "Tsuki | v1.0"
+    assert t.text("nav/app/ui/scripts/script_push_in/desc") == "Slow scale push on the selected layer."
+    assert t.text("nav/app/ui/scripts/script_shake/head/name") == "Shake"
+    assert t.text("nav/app/ui/scripts/script_fade_out/head/name") == "Fade Out"
+    assert t.has("nav/app/ui/scripts/output/log_empty")
+    // Push In writes two scale keys and a summary line.
+    t.tap("nav/app/ui/scripts/script_push_in/run")
+    assert t.app.state.project.key_count() == 30
+    assert t.text("nav/app/ui/scripts/output/log_0") == "Scale = 1.00x @ 0.00s"
+    assert t.text("nav/app/ui/scripts/output/log_1") == "Scale = 1.12x @ 1.00s"
+    assert t.text("nav/app/ui/scripts/output/log_2") == "Push In applied"
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran push_in: 3 ops applied"
+    assert t.app.state.budget.remaining == 150000000 - 6000000
+    // Script edits are undoable from the editor.
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/layers/layers_head/undo")
+    assert t.app.state.project.key_count() == 29
+    t.tap("nav/app/ui/tabs/t3")
+    // Shake writes seven position keys on the selected layer only.
+    t.tap("nav/app/ui/scripts/script_shake/run")
+    assert t.text("nav/app/ui/scripts/output/log_0") == "Position X = 0 px @ 0.00s"
+    assert t.text("nav/app/ui/scripts/output/log_2") == "Position X = -14 px @ 0.20s"
+    assert t.text("nav/app/ui/scripts/output/log_7") == "Shake applied"
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran shake: 8 ops applied"
+    assert t.app.state.project.layers[0].pos_x.len() == 1
+    let after_shake = t.app.state.project.key_count()
+    assert after_shake == 29 + 5
+    // Fade Out adds one opacity key.
+    t.tap("nav/app/ui/scripts/script_fade_out/run")
+    assert t.app.state.project.key_count() == after_shake + 1
+    assert t.text("nav/app/ui/scripts/output/log_0") == "Opacity = 100% @ 0.00s"
+    assert t.text("nav/app/ui/scripts/output/log_1") == "Opacity = 0% @ 1.00s"
+    assert t.text("nav/app/ui/scripts/output/log_2") == "Fade Out applied"
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran fade_out: 3 ops applied"
+    // Cancellation aborts the next run before any operation is applied.
+    let keys_before = t.app.state.project.key_count()
+    t.tap("nav/app/ui/scripts/engine/actions/run_cancel")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Cancellation requested - next run aborts"
+    t.tap("nav/app/ui/scripts/script_push_in/run")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Script cancelled after 0 ops"
+    assert t.has("nav/app/ui/scripts/output/log_empty")
+    assert t.app.state.project.key_count() == keys_before
+    // Resetting the budget clears the cancellation and restores the allowance.
+    t.tap("nav/app/ui/scripts/engine/actions/budget_reset")
+    assert t.app.state.budget.cancelled == false
+    assert t.app.state.budget.remaining == 150000000
+    assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
+    assert t.text("nav/app/ui/scripts/engine/status") == "Instruction budget reset"
+    // Clear log empties the output card.
+    t.tap("nav/app/ui/scripts/output/head/log_clear")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Log cleared"
+    assert t.has("nav/app/ui/scripts/output/log_empty")
+    // Running again works after the reset.
+    t.tap("nav/app/ui/scripts/script_fade_out/run")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran fade_out: 3 ops applied"
+    assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "144000000 left"
+}
+
+test "account: gate states, feature restrictions, demo policies and JSON apply" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/tabs/t4")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "No account policy loaded."
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid local-demo | status ACTIVE"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "No policy applied - showing verified demo account"
+    // Banned account locks everything.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_banned")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Restricted"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Your account has been permanently disabled."
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: blocked"
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Demo policy loaded"
+    // Suspended account.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_suspended")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Restricted"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Your account is suspended for 24 hours."
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-suspended | status SUSPENDED"
+    // Telegram link required.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_link")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Link required"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Link your Telegram account to continue."
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-link | status ACTIVE"
+    // Session refresh required.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_refresh")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Refresh required"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Re-verify your Telegram session."
+    // Offline local mode verifies the gate but blocks cloud sync only.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_offline")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Offline local mode. Connect to the internet to verify Telegram."
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
+    assert t.app.state.policy.feature_allowed("cloud_sync") == false
+    // Linked account with export restricted.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_limited")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
+    // Active account.
+    t.tap("nav/app/ui/account/demos/demo_row/demo_active")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid demo-active | status ACTIVE"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: allowed"
+    // Apply a worker policy from pasted JSON.
+    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-42\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":true}")
+    assert t.app.state.policy_text.len() > 0
+    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Verified"
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-42 | status ACTIVE"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "No account policy loaded."
+    // Worker policy with restricted features and a custom message.
+    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-7\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":true,\"restrictedFeatures\":[\"export\"],\"customMessage\":\"Export paused\"}")
+    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Verified"
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-7 | status ACTIVE"
+    assert t.text("nav/app/ui/account/gate_card/gate_detail") == "Export paused"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_export") == "Export: blocked"
+    assert t.text("nav/app/ui/account/gate_card/features/feat_scripts") == "Scripts: allowed"
+    // Worker policy without a Telegram link asks for the link.
+    t.type_text("nav/app/ui/account/policy_edit/policy_json", "{\"uid\":\"u-8\",\"accountStatus\":\"ACTIVE\",\"telegramLinked\":false,\"botUsername\":\"tsuki_bot\"}")
+    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Link required"
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy applied: Link required"
+    // Invalid JSON is rejected and leaves the current policy in place.
+    t.type_text("nav/app/ui/account/policy_edit/policy_json", "not json at all")
+    t.tap("nav/app/ui/account/policy_edit/actions/policy_apply")
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Invalid policy JSON"
+    assert t.text("nav/app/ui/account/gate_card/gate_uid") == "uid u-8 | status ACTIVE"
+    // Clear empties the editor text.
+    t.tap("nav/app/ui/account/policy_edit/actions/policy_clear")
+    assert t.text("nav/app/ui/account/gate_card/policy_status") == "Policy text cleared"
+    assert t.app.state.policy_text == ""
+}
+
+test "settings: theme, move style, save project and restore it from storage" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+    t.tap("nav/app/ui/tabs/t4")
+    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Dark"
+    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Tsuki"
+    assert t.text("nav/app/ui/account/settings/pref_note") == "Projects are stored as JSON on this device. Tsuki 1.7.2 (46) - pure Blood, Bone Native UI."
+    // Theme toggle flips the app palette immediately.
+    t.tap("nav/app/ui/account/settings/pref_row/theme")
+    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Light"
+    assert t.app.state.settings.theme == "light"
+    t.tap("nav/app/ui/account/settings/pref_row/theme")
+    assert t.text("nav/app/ui/account/settings/pref_row/theme") == "Theme: Dark"
+    assert t.app.state.settings.theme == "dark"
+    // Move style toggle.
+    t.tap("nav/app/ui/account/settings/pref_row/move_style")
+    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Transform"
+    assert t.app.state.settings.move_style == "transform"
+    t.tap("nav/app/ui/account/settings/pref_row/move_style")
+    assert t.text("nav/app/ui/account/settings/pref_row/move_style") == "Motion: Tsuki"
+    assert t.app.state.settings.move_style == "tsuki"
+    // Save writes the project JSON through the storage bridge.
+    let saved = core.project_to_json(t.app.state.project)
+    t.tap("nav/app/ui/account/settings/pref_row/save_proj")
+    assert t.text("nav/app/ui/account/settings/notice") == "Project saved to device storage"
+    let args = t.called("storage", "set")
+    assert args.starts_with("[\"tsuki_project\",")
+    assert args.len() > saved.len()
+    // Mutate the project (delete the selected clip).
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/layers/layer_ops/del")
+    assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "2 layers | 17 keys"
+    // Load asks storage and restores the saved snapshot when the reply arrives.
+    t.tap("nav/app/ui/tabs/t4")
+    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    assert t.app.state.loading_project == true
+    assert t.called("storage", "get") != ""
+    t.reply("storage", 200, saved)
+    assert t.app.state.project.layers.len() == 3
+    assert t.text("nav/app/ui/edit/hero/head/stats") == "3 layers | 29 keys"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Project loaded"
+    assert t.text("nav/app/ui/edit/hero/preview/caption") == "Moon Clip (visible) - coverage 100% at 1.20s"
+    // A missing or corrupt snapshot is reported without touching the project.
+    t.tap("nav/app/ui/tabs/t4")
+    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    t.reply("storage", 0, "")
+    assert t.text("nav/app/ui/account/settings/notice") == "No saved project found"
+    assert t.app.state.project.layers.len() == 3
+    t.tap("nav/app/ui/account/settings/pref_row/load_proj")
+    t.reply("storage", 200, "not a project")
+    assert t.text("nav/app/ui/account/settings/notice") == "No saved project found"
+    assert t.app.state.project.layers.len() == 3
+}
+
+test "app: renders and navigates under the Android environment" {
+    let t = bone.Test.open_in<State, Msg>(initial(), bone.Env { platform: .Android, dark: true, width: 393.0, height: 852.0, top: 24.0, bottom: 24.0 }, draw, on)
+    assert t.text("nav/app/ui/edit/hero/head/name") == "Moonlit Edit"
+    t.tap("nav/app/ui/tabs/t1")
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +35%"
+    t.slide("nav/app/ui/fx/wave/sharp", 0.8)
+    assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +60%"
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
+    t.tap("nav/app/ui/tabs/t3")
+    assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
+    t.tap("nav/app/ui/tabs/t4")
+    assert t.text("nav/app/ui/account/gate_card/head/gate_state") == "Verified"
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    t.wait(200.0)
+    assert t.app.state.project.playhead > 1.3
+    t.tap("nav/app/ui/edit/hero/transport/play")
+    assert t.app.state.transport.playing == false
+}

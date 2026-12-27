@@ -1,0 +1,292 @@
+/// Script registry, sandbox policy, instruction budget and the built-in keyframe scripts.
+namespace core
+
+pub const SCRIPT_MAX_INSTRUCTIONS: i64 = 150000000
+pub const SCRIPT_OBSERVER_THRESHOLD: u64 = 50000
+pub const FEATURE_ENHANCED_JAVA_ACCESS: u32 = 6
+
+pub const SCRIPT_CANCELLED_MSG: str = "Script cancelled"
+pub const SCRIPT_LIMIT_MSG: str = "Script exceeded instruction limit"
+
+/// ScriptInfo: metadata shown in the script browser.
+pub struct ScriptInfo {
+    pub id: str = ""
+    pub file_name: str = ""
+    pub name: str = ""
+    pub author: str = ""
+    pub version: str = ""
+    pub description: str = ""
+    pub file_path: str = ""
+    pub sha256: str = ""
+    pub icon: str = ""
+    pub short_name: str = ""
+}
+
+/// The built-in scripts shipped with the app.
+pub fn builtin_scripts() -> Vec<ScriptInfo> {
+    let out: Vec<ScriptInfo> = []
+    let a = ScriptInfo {
+        id: "push_in", file_name: "push_in.js", name: "Push In", author: "Tsuki", version: "1.0"
+        description: "Slow scale push on the selected layer.", file_path: "builtin://push_in.js"
+        icon: "arrow_upward", short_name: "Push In"
+    }
+    out.push(a)
+    let b = ScriptInfo {
+        id: "shake", file_name: "shake.js", name: "Shake", author: "Tsuki", version: "1.0"
+        description: "Handheld shake keyframes on position.", file_path: "builtin://shake.js"
+        icon: "vibration", short_name: "Shake"
+    }
+    out.push(b)
+    let c = ScriptInfo {
+        id: "fade_out", file_name: "fade_out.js", name: "Fade Out", author: "Tsuki", version: "1.0"
+        description: "Fade the selected layer out over one second.", file_path: "builtin://fade_out.js"
+        icon: "gradient", short_name: "Fade Out"
+    }
+    out.push(c)
+    out
+}
+
+pub fn script_by_id(id: str) -> Option<ScriptInfo> {
+    for s in builtin_scripts() {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Instruction budget (KfScriptHost.RunBudget)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum AbortKind { None, Cancelled, InstructionLimit }
+
+pub fn AbortKind.label(a: AbortKind) -> str {
+    match a {
+        .None => ""
+        .Cancelled => SCRIPT_CANCELLED_MSG
+        .InstructionLimit => SCRIPT_LIMIT_MSG
+    }
+}
+
+@derive(Copy)
+pub struct RunBudget {
+    pub cancelled: bool = false
+    pub remaining: i64 = SCRIPT_MAX_INSTRUCTIONS
+    pub aborts: u64 = 0
+}
+
+pub fn RunBudget.new() -> RunBudget { RunBudget {} }
+
+pub fn RunBudget.reset(mut b: RunBudget) {
+    b.cancelled = false
+    b.remaining = SCRIPT_MAX_INSTRUCTIONS
+    b.aborts = 0
+}
+
+/// Instruction observer: cancellation wins, then the budget is decremented and checked for exhaustion.
+pub fn RunBudget.observe(mut b: RunBudget, instructions: i64) -> AbortKind {
+    if b.cancelled {
+        b.aborts += 1
+        return .Cancelled
+    }
+    b.remaining -= instructions
+    if b.remaining <= 0 {
+        b.aborts += 1
+        return .InstructionLimit
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox policy (KfScriptHost.SandboxFactory)
+// ---------------------------------------------------------------------------
+
+/// ClassShutter.visibleToScripts always returns false: scripts never see Java classes.
+pub fn sandbox_visible_to_scripts(_class_name: str) -> bool { false }
+
+/// hasFeature: enhanced Java access (6) is disabled; everything else keeps the Rhino default.
+pub fn sandbox_feature_enabled(feature: u32) -> bool { feature != FEATURE_ENHANCED_JAVA_ACCESS }
+
+pub fn sandbox_observer_threshold() -> u64 { SCRIPT_OBSERVER_THRESHOLD }
+
+// ---------------------------------------------------------------------------
+// JS-like argument coercion (KfScriptHost.as*)
+// ---------------------------------------------------------------------------
+
+/// asDouble: undefined/null use the fallback, NaN also falls back.
+pub fn js_as_double(v: Option<f64>, fallback: f64) -> f64 {
+    if v is .Some(x) {
+        if x != x { return fallback }
+        return x
+    }
+    fallback
+}
+
+/// asInt/asLong: round half away from zero like java.lang.Math.round.
+pub fn js_round(x: f64) -> i64 {
+    if x != x { return 0 }
+    if x >= 0.0 { return std.f64.floor(x + 0.5).to_i64() }
+    (0.0 - std.f64.floor((0.0 - x) + 0.5)).to_i64()
+}
+
+pub fn js_as_int(v: Option<f64>, fallback: i64) -> i64 {
+    js_round(js_as_double(v, fallback.to_f64()))
+}
+
+pub fn js_as_bool(v: Option<bool>, fallback: bool) -> bool {
+    if v is .Some(x) { x } else { fallback }
+}
+
+/// Context.toBoolean for numbers: NaN and zero are false.
+pub fn js_truthy_number(x: f64) -> bool { x != 0.0 && x == x }
+
+/// Context.toBoolean for strings: only the empty string is false.
+pub fn js_truthy_string(s: str) -> bool { s.len() > 0 }
+
+pub fn js_as_string(v: Option<str>, fallback: str) -> str {
+    if v is .Some(x) { x.clone() } else { fallback.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in script operations and the runner
+// ---------------------------------------------------------------------------
+
+pub const OP_SET_KEY: u32 = 0
+pub const OP_TOGGLE_KEY: u32 = 1
+pub const OP_MOVE_LAYER: u32 = 2
+pub const OP_SCALE_LAYER: u32 = 3
+pub const OP_FADE_OUT: u32 = 4
+pub const OP_WAIT: u32 = 5
+pub const OP_LOG: u32 = 6
+
+/// Cost charged to the budget for one operation.
+pub const OP_COST: i64 = 2000000
+pub const WAIT_FRAME_COST: i64 = 500000
+
+pub struct ScriptOp {
+    pub kind: u32 = OP_SET_KEY
+    pub prop: u32 = 0
+    pub t: f32 = 0.0
+    pub t1: f32 = 0.0
+    pub v: f32 = 0.0
+    pub frames: u64 = 0
+    pub text: str = ""
+}
+
+pub fn op_set_key(prop: u32, t: f32, v: f32) -> ScriptOp { ScriptOp { kind: OP_SET_KEY, prop, t, v } }
+pub fn op_toggle_key(prop: u32, t: f32) -> ScriptOp { ScriptOp { kind: OP_TOGGLE_KEY, prop, t } }
+pub fn op_move_layer(t: f32, dx: f32, dy: f32) -> ScriptOp { ScriptOp { kind: OP_MOVE_LAYER, t, t1: dy, v: dx } }
+pub fn op_scale_layer(t: f32, factor: f32) -> ScriptOp { ScriptOp { kind: OP_SCALE_LAYER, t, v: factor } }
+pub fn op_fade_out(t0: f32, t1: f32) -> ScriptOp { ScriptOp { kind: OP_FADE_OUT, t: t0, t1 } }
+pub fn op_wait(frames: u64) -> ScriptOp { ScriptOp { kind: OP_WAIT, frames } }
+pub fn op_log(text: str) -> ScriptOp { ScriptOp { kind: OP_LOG, text: text.clone() } }
+
+pub fn op_cost(op: ScriptOp) -> i64 {
+    if op.kind == OP_WAIT { return OP_COST + op.frames.to_i64() * WAIT_FRAME_COST }
+    OP_COST
+}
+
+/// The operations behind each built-in script id.
+pub fn builtin_ops(id: str) -> Vec<ScriptOp> {
+    let out: Vec<ScriptOp> = []
+    if id == "push_in" {
+        out.push(op_set_key(3, 0.0, 1.0))
+        out.push(op_set_key(3, 1.0, 1.12))
+        out.push(op_log("Push In applied"))
+    } else if id == "shake" {
+        out.push(op_set_key(1, 0.0, 0.0))
+        out.push(op_set_key(1, 0.1, 18.0))
+        out.push(op_set_key(1, 0.2, -14.0))
+        out.push(op_set_key(1, 0.3, 0.0))
+        out.push(op_set_key(2, 0.0, 0.0))
+        out.push(op_set_key(2, 0.15, -9.0))
+        out.push(op_set_key(2, 0.3, 0.0))
+        out.push(op_log("Shake applied"))
+    } else if id == "fade_out" {
+        out.push(op_set_key(0, 0.0, 1.0))
+        out.push(op_set_key(0, 1.0, 0.0))
+        out.push(op_log("Fade Out applied"))
+    } else {
+        out.push(op_log("Unknown script"))
+    }
+    out
+}
+
+pub struct ScriptRun {
+    pub applied: u64 = 0
+    pub total: u64 = 0
+    /// Empty on success, otherwise the abort message.
+    pub aborted: str = ""
+    pub log: Vec<str> = []
+    pub remaining: i64 = SCRIPT_MAX_INSTRUCTIONS
+}
+
+pub fn ScriptRun.ok(r: ScriptRun) -> bool { r.aborted.len() == 0 }
+
+/// Runs `ops` against the selected layer of `p`, charging the budget before each operation.
+/// When the budget is cancelled or exhausted the run aborts and the remaining operations are skipped.
+pub fn run_script(mut p: Project, mut budget: RunBudget, ops: Vec<ScriptOp>) -> ScriptRun {
+    let run = ScriptRun { total: ops.len(), remaining: budget.remaining }
+    for op in ops {
+        if budget.cancelled {
+            run.aborted = SCRIPT_CANCELLED_MSG
+            run.remaining = budget.remaining
+            return run
+        }
+        budget.remaining -= op_cost(op)
+        if budget.remaining <= 0 {
+            budget.aborts += 1
+            run.aborted = SCRIPT_LIMIT_MSG
+            run.remaining = budget.remaining
+            return run
+        }
+        apply_op(mut p, op, mut run)
+        run.applied += 1
+    }
+    run.remaining = budget.remaining
+    run
+}
+
+fn apply_op(mut p: Project, op: ScriptOp, mut run: ScriptRun) {
+    let kind = op.kind
+    if kind == OP_WAIT { return }
+    if kind == OP_LOG {
+        run.log.push(op.text.clone())
+        return
+    }
+    if p.selected_layer() is .None {
+        run.log.push("No layer selected")
+        return
+    }
+    let id = p.selected
+    if kind == OP_SET_KEY {
+        let _ = p.set_key(id, op.prop, op.t, op.v, .Linear)
+        run.log.push("${prop_label(op.prop)} = ${format_value(op.prop, op.v)} @ ${std.text.fmt_f32_fixed(op.t, 2)}s")
+    } else if kind == OP_TOGGLE_KEY {
+        let _ = p.toggle_key(id, op.prop, op.t)
+        run.log.push("Toggled ${prop_label(op.prop)} key @ ${std.text.fmt_f32_fixed(op.t, 2)}s")
+    } else if kind == OP_MOVE_LAYER {
+        let l = p.layers[p.index()].clone()
+        let x = l.value_at(1, op.t) + op.v
+        let y = l.value_at(2, op.t) + op.t1
+        let _ = p.set_key(id, 1, op.t, x, .Linear)
+        let _ = p.set_key(id, 2, op.t, y, .Linear)
+        run.log.push("Moved layer @ ${std.text.fmt_f32_fixed(op.t, 2)}s")
+    } else if kind == OP_SCALE_LAYER {
+        let l = p.layers[p.index()].clone()
+        let s = l.value_at(3, op.t) * op.v
+        let _ = p.set_key(id, 3, op.t, s, .Linear)
+        run.log.push("Scaled layer @ ${std.text.fmt_f32_fixed(op.t, 2)}s")
+    } else if kind == OP_FADE_OUT {
+        let l = p.layers[p.index()].clone()
+        let start_v = l.value_at(0, op.t)
+        let _ = p.set_key(id, 0, op.t, start_v, .Linear)
+        let _ = p.set_key(id, 0, op.t1, 0.0, .Linear)
+        run.log.push("Faded out ${std.text.fmt_f32_fixed(op.t, 2)}s - ${std.text.fmt_f32_fixed(op.t1, 2)}s")
+    }
+}
+
+/// Runs a built-in script by id.
+pub fn run_builtin(mut p: Project, mut budget: RunBudget, id: str) -> ScriptRun {
+    run_script(mut p, mut budget, builtin_ops(id))
+}

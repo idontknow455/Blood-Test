@@ -1,0 +1,273 @@
+﻿/// JSON persistence for projects (the `.tsuki` / autosave format, version 2).
+namespace core
+
+pub fn num(x: f32) -> str { std.text.fmt_f32_fixed(x, 4) }
+
+pub fn json_escape(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if b == '\n' {
+            out.push("\\n")
+            i += 1
+        } else if b == '\r' {
+            out.push("\\r")
+            i += 1
+        } else if b == '\t' {
+            out.push("\\t")
+            i += 1
+        } else if b < 32u8 {
+            out.push("\\u00")
+            out.push(std.text.to_hex([b]))
+            i += 1
+        } else if b >= 128u8 {
+            // Copy one whole UTF-8 sequence unchanged.
+            let seq: u64 = if b >= 240u8 { 4 } else if b >= 224u8 { 3 } else if b >= 192u8 { 2 } else { 1 }
+            let end = if i + seq > n { n } else { i + seq }
+            out.push(s[i..end])
+            i = end
+        } else {
+            out.push(s[i..i + 1])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn track_json(tr: Track) -> str {
+    let out = "["
+    for i in 0..tr.keys.len() {
+        if i > 0 { out.push(",") }
+        let k = tr.keys[i]
+        out.push("{\"t\":")
+        out.push(num(k.t))
+        out.push(",\"v\":")
+        out.push(num(k.v))
+        out.push(",\"i\":")
+        out.push("${k.interp.code()}")
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn layer_to_json(l: Layer) -> str {
+    let out = "{\"id\":${l.id},\"name\":\""
+    out.push(json_escape(l.name))
+    out.push("\",\"kind\":${layer_kind_code(l.kind)},\"start\":")
+    out.push(num(l.start))
+    out.push(",\"end\":")
+    out.push(num(l.end))
+    out.push(",\"visible\":${l.visible},\"locked\":${l.locked},\"speed\":")
+    out.push(num(l.speed))
+    out.push(",\"shutter\":")
+    out.push(num(l.shutter_deg))
+    out.push(",\"tint\":${l.tint}")
+    out.push(",\"opacity\":")
+    out.push(track_json(l.opacity))
+    out.push(",\"pos_x\":")
+    out.push(track_json(l.pos_x))
+    out.push(",\"pos_y\":")
+    out.push(track_json(l.pos_y))
+    out.push(",\"scale\":")
+    out.push(track_json(l.scale))
+    out.push(",\"rotation\":")
+    out.push(track_json(l.rotation))
+    out.push("}")
+    out
+}
+
+pub fn project_to_json(p: Project) -> str {
+    let out = "{\"version\":2,\"name\":\""
+    out.push(json_escape(p.name))
+    out.push("\",\"width\":${p.width},\"height\":${p.height},\"fps\":")
+    out.push(num(p.fps))
+    out.push(",\"duration\":")
+    out.push(num(p.duration))
+    out.push(",\"next_id\":${p.next_id},\"selected\":${p.selected},\"playhead\":")
+    out.push(num(p.playhead))
+    out.push(",\"wave_sharpness\":")
+    out.push(num(p.wave_sharpness))
+    out.push(",\"wave_amount\":")
+    out.push(num(p.wave_amount))
+    out.push(",\"wave_speed\":")
+    out.push(num(p.wave_speed))
+    out.push(",\"motion_shutter\":")
+    out.push(num(p.motion_shutter))
+    out.push(",\"motion_samples\":${p.motion_samples},\"layers\":[")
+    for i in 0..p.layers.len() {
+        if i > 0 { out.push(",") }
+        out.push(layer_to_json(p.layers[i]))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn j_f32(v: view std.json.Value, key: str, fallback: f32) -> f32 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { return n.to_f32() }
+    }
+    fallback
+}
+
+priv fn j_u64(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return n }
+        if x.as_i64() is .Some(n) {
+            if n >= 0 { return n.to_u64() }
+        }
+    }
+    fallback
+}
+
+priv fn j_bool(v: view std.json.Value, key: str, fallback: bool) -> bool { std.json_read_bool(v, key, fallback) }
+
+priv fn j_str(v: view std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(n) { return n }
+    }
+    fallback.clone()
+}
+
+priv fn parse_track(v: view std.json.Value) -> Track {
+    let tr = Track.new()
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(k) {
+            let t = j_f32(k, "t", 0.0)
+            let val = j_f32(k, "v", 0.0)
+            let code = j_u64(k, "i", 0)
+            tr.keys.push(Key { t, v: val, interp: interp_from_code(code.to_u32()) })
+        }
+    }
+    tr.sort()
+    tr
+}
+
+priv fn parse_layer(v: view std.json.Value) -> Layer {
+    let id = j_u64(v, "id", 1)
+    let name = j_str(v, "name", "Layer")
+    let kind = layer_kind_from_code(j_u64(v, "kind", 0).to_u32())
+    let op = Track.constant(1.0)
+    let px = Track.constant(0.0)
+    let py = Track.constant(0.0)
+    let sc = Track.constant(1.0)
+    let ro = Track.constant(0.0)
+    if v.get_view("opacity") is .Some(t) { op = parse_track(t) }
+    if v.get_view("pos_x") is .Some(t) { px = parse_track(t) }
+    if v.get_view("pos_y") is .Some(t) { py = parse_track(t) }
+    if v.get_view("scale") is .Some(t) { sc = parse_track(t) }
+    if v.get_view("rotation") is .Some(t) { ro = parse_track(t) }
+    Layer {
+        id, name, kind
+        start: j_f32(v, "start", 0.0)
+        end: j_f32(v, "end", 5.0)
+        visible: j_bool(v, "visible", true)
+        locked: j_bool(v, "locked", false)
+        speed: j_f32(v, "speed", 1.0)
+        shutter_deg: j_f32(v, "shutter", 0.0)
+        tint: j_u64(v, "tint", layer_tint(id).to_u64()).to_u32()
+        opacity: op, pos_x: px, pos_y: py, scale: sc, rotation: ro
+    }
+}
+
+/// Parses a project JSON document. Returns `.None` for malformed or future-version files.
+pub fn project_from_json(text: str) -> Option<Project> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() { return .None }
+    let version = j_u64(root, "version", 1)
+    if version > 2 { return .None }
+    let p = Project {
+        name: j_str(root, "name", "Untitled")
+        width: j_u64(root, "width", 1920).to_u32()
+        height: j_u64(root, "height", 1080).to_u32()
+        fps: j_f32(root, "fps", 30.0)
+        duration: j_f32(root, "duration", 10.0)
+        next_id: j_u64(root, "next_id", 1)
+        selected: j_u64(root, "selected", 0)
+        playhead: j_f32(root, "playhead", 0.0)
+        wave_sharpness: j_f32(root, "wave_sharpness", 0.0)
+        wave_amount: j_f32(root, "wave_amount", 0.4)
+        wave_speed: j_f32(root, "wave_speed", 1.0)
+        motion_shutter: j_f32(root, "motion_shutter", 0.0)
+        motion_samples: j_u64(root, "motion_samples", 8).to_u32()
+    }
+    if p.fps < 1.0 || p.fps > 240.0 { p.fps = 30.0 }
+    if p.duration < 0.1 { p.duration = 0.1 }
+    if p.width < 16 { p.width = 1920 }
+    if p.height < 16 { p.height = 1080 }
+    p.wave_sharpness = if p.wave_sharpness < -1.0 { -1.0 } else if p.wave_sharpness > 1.0 { 1.0 } else { p.wave_sharpness }
+    if p.motion_shutter < 0.0 { p.motion_shutter = 0.0 }
+    if p.motion_shutter > 360.0 { p.motion_shutter = 360.0 }
+    if p.motion_samples < 1 { p.motion_samples = 1 }
+    if p.motion_samples > 64 { p.motion_samples = 64 }
+    let max_id: u64 = 0
+    if root.get_view("layers") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(lv) {
+                let layer = parse_layer(lv)
+                if layer.id > max_id { max_id = layer.id }
+                p.layers.push(layer)
+            }
+        }
+    }
+    if p.next_id <= max_id { p.next_id = max_id + 1 }
+    if p.find_layer(p.selected) is .None {
+        p.selected = if p.layers.len() > 0 { p.layers[0].id } else { 0 }
+    }
+    if p.playhead < 0.0 { p.playhead = 0.0 }
+    if p.playhead > p.duration { p.playhead = p.duration }
+    .Some(p)
+}
+
+/// Settings persisted in Android SharedPreferences `tsuki_settings`.
+pub struct Settings {
+    pub theme: str = "dark"
+    pub move_style: str = "tsuki"
+    pub autosave: bool = true
+    pub ruler_snapped: bool = true
+    pub worker_url: str = ""
+    pub bot_username: str = ""
+    pub policy_json: str = ""
+}
+
+pub fn move_style_norm(raw: str) -> str {
+    if raw.trim() == "transform" { "transform" } else { "tsuki" }
+}
+
+pub fn theme_norm(raw: str) -> str {
+    if raw.trim() == "light" { "light" } else { "dark" }
+}
+
+pub fn settings_to_json(s: Settings) -> str {
+    let out = "{\"theme\":\""
+    out.push(json_escape(s.theme))
+    out.push("\",\"tsuki_move_style\":\"")
+    out.push(json_escape(move_style_norm(s.move_style)))
+    out.push("\",\"autosave\":${s.autosave},\"ruler_snapped\":${s.ruler_snapped},\"worker_url\":\"")
+    out.push(json_escape(s.worker_url))
+    out.push("\",\"bot_username\":\"")
+    out.push(json_escape(s.bot_username))
+    out.push("\"}")
+    out
+}
+
+pub fn settings_from_json(text: str) -> Settings {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return Settings {} }
+    if !root.is_object() { return Settings {} }
+    Settings {
+        theme: theme_norm(j_str(root, "theme", "dark"))
+        move_style: move_style_norm(j_str(root, "tsuki_move_style", "tsuki"))
+        autosave: j_bool(root, "autosave", true)
+        ruler_snapped: j_bool(root, "ruler_snapped", true)
+        worker_url: j_str(root, "worker_url", "")
+        bot_username: j_str(root, "bot_username", "")
+    }
+}

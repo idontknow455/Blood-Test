@@ -1,0 +1,51 @@
+/// Undo / redo history over whole-project snapshots.
+namespace core
+
+pub const HISTORY_LIMIT: u64 = 50
+
+pub struct History {
+    pub undo_stack: Vec<Project> = []
+    pub redo_stack: Vec<Project> = []
+    pub limit: u64 = HISTORY_LIMIT
+}
+
+pub fn History.new() -> History { History {} }
+
+/// Records `before` (the state before an edit) and clears the redo branch.
+pub fn History.push(mut h: History, before: Project) {
+    h.undo_stack.push(before.clone())
+    h.redo_stack.clear()
+    let lim = if h.limit < 1 { 1 } else { h.limit }
+    if h.undo_stack.len() > lim {
+        let excess = h.undo_stack.len() - lim
+        let kept = h.undo_stack.slice(excess, h.undo_stack.len())
+        h.undo_stack = kept
+    }
+}
+
+pub fn History.can_undo(h: History) -> bool { h.undo_stack.len() > 0 }
+pub fn History.can_redo(h: History) -> bool { h.redo_stack.len() > 0 }
+
+/// Restores the previous snapshot into `current`. Returns false when there is nothing to undo.
+pub fn History.undo(mut h: History, mut current: Project) -> bool {
+    if h.undo_stack.try_pop() is .Some(prev) {
+        h.redo_stack.push(current.clone())
+        current = prev
+        return true
+    }
+    false
+}
+
+pub fn History.redo(mut h: History, mut current: Project) -> bool {
+    if h.redo_stack.try_pop() is .Some(next) {
+        h.undo_stack.push(current.clone())
+        current = next
+        return true
+    }
+    false
+}
+
+pub fn History.clear(mut h: History) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+}

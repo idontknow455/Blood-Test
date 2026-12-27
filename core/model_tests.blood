@@ -1,0 +1,141 @@
+namespace core
+
+test "model: track interpolates between keys and holds at the edges" {
+    let tr = Track { keys: [Key { t: 0.0, v: 0.0, interp: .Linear }, Key { t: 2.0, v: 10.0, interp: .Linear }] }
+    assert tr.value_at(-1.0) == 0.0
+    assert tr.value_at(0.0) == 0.0
+    assert tr.value_at(1.0) == 5.0
+    assert tr.value_at(2.0) == 10.0
+    assert tr.value_at(9.0) == 10.0
+}
+
+test "model: hold and ease curves" {
+    let hold = Track { keys: [Key { t: 0.0, v: 1.0, interp: .Hold }, Key { t: 4.0, v: 9.0, interp: .Linear }] }
+    assert hold.value_at(3.9) == 1.0
+    assert hold.value_at(4.0) == 9.0
+    assert ease(0.5, .Linear) == 0.5
+    assert ease(0.5, .EaseIn) == 0.25
+    assert ease(0.5, .EaseOut) == 0.75
+    assert ease(0.5, .EaseInOut) == 0.5
+    assert ease(0.25, .EaseInOut) == 0.125
+    assert ease(0.75, .EaseInOut) == 0.875
+    assert ease(-1.0, .EaseIn) == 0.0
+    assert ease(2.0, .EaseOut) == 1.0
+}
+
+test "model: set_key replaces a nearby key and keeps the track sorted" {
+    let tr = Track.new()
+    tr.set_key(2.0, 20.0, .Linear)
+    tr.set_key(0.5, 5.0, .EaseIn)
+    tr.set_key(1.0, 10.0, .Linear)
+    assert tr.len() == 3
+    assert tr.keys[0].t == 0.5
+    assert tr.keys[1].t == 1.0
+    assert tr.keys[2].t == 2.0
+    tr.set_key(1.0005, 11.0, .Hold)
+    assert tr.len() == 3
+    assert tr.keys[1].v == 11.0
+    assert tr.keys[1].interp is .Hold
+    assert tr.remove_near(9.0) == false
+    assert tr.remove_near(2.0) == true
+    assert tr.len() == 2
+}
+
+test "model: cutting a track preserves sampled values on both sides" {
+    let tr = Track { keys: [Key { t: 0.0, v: 0.0, interp: .Linear }, Key { t: 4.0, v: 8.0, interp: .Linear }] }
+    let (lo, ro) = tr.cut(2.0)
+    assert lo.value_at(1.0) == 2.0
+    assert lo.value_at(2.0) == 4.0
+    assert ro.value_at(2.0) == 4.0
+    assert ro.value_at(3.0) == 6.0
+    assert ro.value_at(1.0) == 4.0
+    assert lo.len() == 2
+    assert ro.len() == 2
+}
+
+test "model: demo project layers animate across time" {
+    let p = Project.demo()
+    assert p.layers.len() == 3
+    assert p.selected != 0
+    let idx = p.find_layer(2) ?? 0
+    let title = p.layers[idx]
+    assert title.name == "Title - Tsuki"
+    assert title.value_at(0, 0.5) == 0.0
+    assert title.value_at(0, 1.6) == 1.0
+    assert title.value_at(1, 1.05) < 0.0
+    assert title.value_at(1, 1.6) == 0.0
+    assert title.coverage(0.2) == 0.0
+    assert title.coverage(2.0) == 1.0
+}
+
+test "model: project layer operations" {
+    let p = Project.new()
+    let a = p.add_layer("A", .Video)
+    let b = p.add_layer("B", .Text)
+    assert a == 1 && b == 2
+    assert p.selected == b
+    assert p.layers.len() == 2
+    p.layers[0].start = 0.0
+    p.layers[0].end = 8.0
+    p.set_speed(a, 9.0)
+    assert p.layers[0].speed == 4.0
+    let c = p.duplicate_layer(a)
+    assert c == 3
+    assert p.layers.len() == 3
+    assert p.layers[2].name == "A copy"
+    p.move_layer(2, 0)
+    assert p.layers[0].id == c
+    assert p.remove_layer(b) == true
+    assert p.find_layer(b) is .None
+    assert p.layers.len() == 2
+    p.select(a)
+    p.set_playhead(99.0)
+    assert p.playhead == 10.0
+    p.set_playhead(-3.0)
+    assert p.playhead == 0.0
+    p.set_playhead(2.0)
+    p.set_bounds(a, -5.0, 7.5)
+    assert p.layers[1].start == 0.0 && p.layers[1].end == 7.5
+}
+
+test "model: splitting a layer copies animation onto the right half" {
+    let p = Project.new()
+    let id = p.add_layer("Clip", .Video)
+    p.layers[0].start = 0.0
+    p.layers[0].end = 8.0
+    p.layers[0].pos_x = Track { keys: [Key { t: 0.0, v: 0.0, interp: .Linear }, Key { t: 8.0, v: 80.0, interp: .Linear }] }
+    assert p.split_layer(id, 4.0) == true
+    assert p.layers.len() == 2
+    assert p.layers[0].end == 4.0
+    assert p.layers[1].start == 4.0
+    assert p.layers[1].end == 8.0
+    assert p.layers[1].name == "Clip B"
+    assert p.layers[0].value_at(1, 4.0) == 40.0
+    assert p.layers[1].value_at(1, 6.0) == 60.0
+    assert p.layers[1].value_at(3, 4.0) == 1.0
+    assert p.split_layer(id, 0.01) == false
+    assert p.split_layer(999, 2.0) == false
+}
+
+test "model: key toggling and frame stepping" {
+    let p = Project.new()
+    let id = p.add_layer("Layer", .Video)
+    assert p.toggle_key(id, 2, 1.0) == true
+    assert p.layers[0].pos_y.index_near(1.0) is .Some(1)
+    assert p.toggle_key(id, 2, 1.0) == false
+    assert p.layers[0].pos_y.len() == 1
+    p.layers[0].set_key(3, 2.0, 2.0, .EaseIn)
+    assert p.layers[0].value_at(3, 2.0) == 2.0
+    p.set_playhead(1.0)
+    assert p.step_playhead(-100) == 0.0
+    p.set_playhead(1.0)
+    assert p.step_playhead(1) > 1.03
+    assert p.total_frames() == 300
+    assert p.key_count() == 6
+    assert format_value(0, 0.5) == "50%"
+    assert format_value(3, 1.5) == "1.50x"
+    p.set_playhead(1.0)
+    assert p.timecode() == "00:01:00"
+    p.set_playhead(1.0 + 1.0 / 30.0)
+    assert p.timecode() == "00:01:01"
+}

@@ -1,0 +1,169 @@
+namespace core
+
+test "scripts: registry metadata" {
+    let all = builtin_scripts()
+    assert all.len() == 3
+    assert all[0].id == "push_in"
+    assert all[1].name == "Shake"
+    assert all[2].file_path == "builtin://fade_out.js"
+    let s = script_by_id("shake") ?? ScriptInfo {}
+    assert s.author == "Tsuki"
+    // Built-in entries fill icon and short name; a bare literal leaves the defaults.
+    let plain = ScriptInfo { id: "x", file_name: "x.js", name: "X", author: "me", version: "0.1", description: "d", file_path: "/p", sha256: "abc" }
+    assert all[0].icon == "arrow_upward"
+    assert plain.icon == ""
+    assert plain.short_name == ""
+    assert script_by_id("missing") is .None
+    assert OP_SET_KEY == 0 && OP_LOG == 6
+    assert SCRIPT_MAX_INSTRUCTIONS == 150000000
+    assert sandbox_observer_threshold() == 50000
+}
+
+test "scripts: sandbox hides classes and disables feature 6" {
+    assert sandbox_visible_to_scripts("java.lang.Runtime") == false
+    assert sandbox_visible_to_scripts("Packages.anything") == false
+    assert sandbox_feature_enabled(FEATURE_ENHANCED_JAVA_ACCESS) == false
+    assert sandbox_feature_enabled(0) == true
+    assert sandbox_feature_enabled(7) == true
+}
+
+test "scripts: budget observer checks cancellation before spending" {
+    let b = RunBudget.new()
+    assert b.remaining == 150000000
+    assert b.observe(50000) is .None
+    assert b.remaining == 149950000
+    b.cancelled = true
+    assert b.observe(10) is .Cancelled
+    assert b.remaining == 149950000
+    assert b.aborts == 1
+    b.reset()
+    assert b.cancelled == false
+    assert b.remaining == 150000000
+    b.remaining = 50000
+    assert b.observe(50000) is .InstructionLimit
+    assert b.remaining == 0
+    assert b.aborts == 1
+    assert b.observe(1) is .InstructionLimit
+    b.remaining = 60000
+    assert b.observe(50000) is .None
+    assert AbortKind.label(.None) == ""
+    assert AbortKind.label(.Cancelled) == "Script cancelled"
+    assert AbortKind.label(.InstructionLimit) == "Script exceeded instruction limit"
+}
+
+test "scripts: argument coercions follow Rhino semantics" {
+    assert js_as_double(.None, 7.5) == 7.5
+    assert js_as_double(.Some(2.25), 7.5) == 2.25
+    assert js_as_double(.Some(0.0 / 0.0), 7.5) == 7.5
+    assert js_as_int(.Some(2.5), 0) == 3
+    assert js_as_int(.Some(2.49), 0) == 2
+    assert js_as_int(.Some(-2.5), 0) == -3
+    assert js_as_int(.None, 4) == 4
+    assert js_round(-0.4) == 0
+    assert js_as_bool(.None, true) == true
+    assert js_as_bool(.Some(false), true) == false
+    assert js_truthy_number(0.0) == false
+    assert js_truthy_number(0.0 / 0.0) == false
+    assert js_truthy_number(-1.0) == true
+    assert js_truthy_string("") == false
+    assert js_truthy_string("0") == true
+    assert js_as_string(.None, "fallback") == "fallback"
+    assert js_as_string(.Some("given"), "fallback") == "given"
+}
+
+test "scripts: built-in push in writes scale keys and logs" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    let before = p.layers[p.index()].scale.len()
+    let run = run_builtin(mut p, mut b, "push_in")
+    assert run.ok() == true
+    assert run.applied == 3
+    assert run.total == 3
+    assert run.log.len() == 3
+    assert run.log[0] == "Scale = 1.00x @ 0.00s"
+    assert run.log[2] == "Push In applied"
+    let l = p.layers[p.index()]
+    assert l.scale.len() == before + 2
+    assert l.value_at(3, 0.0) == 1.0
+    assert l.value_at(3, 1.0) > 1.119 && l.value_at(3, 1.0) < 1.121
+    // 3 ops minus log cost from the budget.
+    assert b.remaining == SCRIPT_MAX_INSTRUCTIONS - 3 * OP_COST
+    assert run.remaining == b.remaining
+}
+
+test "scripts: shake and fade out only touch the selected layer" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    let other_x = p.layers[0].pos_x.len()
+    let run = run_builtin(mut p, mut b, "shake")
+    assert run.ok() == true
+    assert run.applied == 8
+    let l = p.layers[1]
+    assert l.pos_x.value_at(0.1) == 18.0
+    assert l.pos_y.value_at(0.15) == -9.0
+    assert p.layers[0].pos_x.len() == other_x
+    let run2 = run_builtin(mut p, mut b, "fade_out")
+    assert run2.ok() == true
+    assert p.layers[1].opacity.value_at(0.0) == 1.0
+    assert p.layers[1].opacity.value_at(1.0) == 0.0
+    // Unknown scripts do nothing but log.
+    let run3 = run_builtin(mut p, mut b, "nope")
+    assert run3.ok() == true
+    assert run3.log[0] == "Unknown script"
+    assert run.log.len() == 8
+    assert run2.log.len() == 3
+}
+
+test "scripts: cancellation and instruction limits abort mid-run" {
+    let p = Project.demo()
+    let b = RunBudget.new()
+    b.cancelled = true
+    p.selected = p.layers[2].id
+    let before = p.layers[2].scale.len()
+    let run = run_script(mut p, mut b, builtin_ops("push_in"))
+    assert run.ok() == false
+    assert run.aborted == "Script cancelled"
+    assert run.applied == 0
+    assert p.layers[2].scale.len() == before
+    // Limit allows the first op (cost 2M, remaining 2.5M) but not the second.
+    // Layer 1 has no scale key at 0.0, so the first op appends a key.
+    let b2 = RunBudget.new()
+    b2.remaining = 2500000
+    let p2 = Project.demo()
+    p2.selected = p2.layers[1].id
+    let before2 = p2.layers[1].scale.len()
+    let run2 = run_builtin(mut p2, mut b2, "push_in")
+    assert run2.ok() == false
+    assert run2.aborted == "Script exceeded instruction limit"
+    assert run2.applied == 1
+    assert p2.layers[1].scale.len() == before2 + 1
+    assert p2.layers[1].scale.value_at(0.0) == 1.0
+    assert b2.aborts == 1
+    // A zero-cost log exactly at the remaining budget still trips the limit.
+    let b3 = RunBudget.new()
+    b3.remaining = OP_COST
+    let p3 = Project.demo()
+    let run3 = run_builtin(mut p3, mut b3, "push_in")
+    assert run3.aborted == "Script exceeded instruction limit"
+    assert run3.applied == 0
+    // Waiting costs extra per frame.
+    assert op_cost(op_wait(10)) == OP_COST + 5000000
+    let p4 = Project.demo()
+    let b4 = RunBudget.new()
+    let run4 = run_script(mut p4, mut b4, [op_wait(2), op_log("done")])
+    assert run4.ok() == true
+    assert run4.applied == 2
+    assert run4.log[0] == "done"
+}
+
+test "scripts: operations on an empty project do not crash" {
+    let p = Project.new()
+    let b = RunBudget.new()
+    let run = run_script(mut p, mut b, [op_set_key(0, 1.0, 0.5)])
+    assert run.ok() == true
+    assert run.applied == 1
+    assert run.log[0] == "No layer selected"
+    assert p.layers.len() == 0
+}

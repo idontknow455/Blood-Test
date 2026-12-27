@@ -1,0 +1,67 @@
+namespace core
+
+test "io: project round trips through JSON" {
+    let p = Project.demo()
+    let text = project_to_json(p)
+    let back = project_from_json(text) ?? Project.new()
+    assert back.name == p.name
+    assert back.layers.len() == p.layers.len()
+    assert back.selected == p.selected
+    assert back.playhead == p.playhead
+    assert back.wave_sharpness == p.wave_sharpness
+    assert back.motion_shutter == p.motion_shutter
+    assert back.layers[1].name == "Title - Tsuki"
+    assert back.layers[1].pos_x.len() == 3
+    assert back.layers[1].pos_x.value_at(1.05) < 0.0
+    assert back.layers[2].kind is .Video
+    assert back.layers[2].rotation.value_at(4.0) == 0.0
+    assert back.layers[2].opacity.keys[1].interp is .EaseOut
+    assert p.key_count() == back.key_count()
+    assert back.next_id == p.next_id + 1 || back.next_id >= p.next_id
+}
+
+test "io: malformed and future files are rejected" {
+    assert project_from_json("not json") is .None
+    assert project_from_json("[]") is .None
+    assert project_from_json("{\"version\":9}") is .None
+    let minimal = project_from_json("{\"version\":1,\"name\":\"Old\",\"layers\":[{\"id\":4,\"name\":\"Legacy\",\"kind\":0,\"start\":0.5,\"end\":2.0}]}") ?? Project.new()
+    assert minimal.name == "Old"
+    assert minimal.layers.len() == 1
+    assert minimal.layers[0].id == 4
+    assert minimal.layers[0].name == "Legacy"
+    assert minimal.layers[0].opacity.value_at(1.0) == 1.0
+    assert minimal.playhead == 0.0
+    assert minimal.selected == 4
+    assert minimal.next_id == 5
+    assert minimal.fps == 30.0
+}
+
+test "io: names with quotes and newlines survive JSON" {
+    let p = Project.new()
+    p.name = "Quote \" and \\ slash\nline"
+    let text = project_to_json(p)
+    let back = project_from_json(text) ?? Project.new()
+    assert back.name == "Quote \" and \\ slash\nline"
+    assert json_escape("a\tb") == "a\\tb"
+}
+
+test "io: settings use the tsuki_settings keys" {
+    let s = settings_from_json("{\"theme\":\"light\",\"tsuki_move_style\":\"transform\",\"autosave\":false,\"worker_url\":\"https://x.test\",\"bot_username\":\"suki_bot\"}")
+    assert s.theme == "light"
+    assert s.move_style == "transform"
+    assert s.autosave == false
+    assert s.worker_url == "https://x.test"
+    assert s.bot_username == "suki_bot"
+    let text = settings_to_json(s)
+    assert text.contains("\"tsuki_move_style\":\"transform\"")
+    assert text.contains("\"theme\":\"light\"")
+    assert settings_from_json("{\"theme\":\"light\"}").theme == "light"
+    let back = settings_from_json(text)
+    assert back.theme == "light"
+    assert back.autosave == false
+    assert move_style_norm("bogus") == "tsuki"
+    assert theme_norm("") == "dark"
+    let bad = settings_from_json("{oops")
+    assert bad.theme == "dark"
+    assert bad.move_style == "tsuki"
+}

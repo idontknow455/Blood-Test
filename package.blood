@@ -1,0 +1,8 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bone", source: .Path { path: "../bone-native/bone" }, allow_ffi: true }
+        Dep { name: "core", source: .Path { path: "core" } }
+    ]
+}

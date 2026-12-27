@@ -1,0 +1,256 @@
+﻿/// The account gate: AccountPolicy (worker JSON), gate states and feature rules,
+/// ported from com.tsuki.mai.auth.AccountPolicy plus the AuthConfig constants.
+namespace core
+
+pub const APP_BUILD: u32 = 46
+pub const APP_VERSION: str = "1.7.2"
+pub const PLATFORM: str = "android"
+pub const DEFAULT_WORKER_URL: str = "https://tsuki-bot.kagedrop.workers.dev"
+pub const DEFAULT_POLICY_TTL_SEC: i64 = 900
+pub const OFFLINE_POLICY_TTL_SEC: i64 = 300
+
+@derive(Copy, Eq)
+pub enum GateState { Checking, LinkRequired, RefreshRequired, RestrictedLock, Verified }
+
+pub fn GateState.label(g: GateState) -> str {
+    match g {
+        .Checking => "Checking"
+        .LinkRequired => "Link required"
+        .RefreshRequired => "Refresh required"
+        .RestrictedLock => "Restricted"
+        .Verified => "Verified"
+    }
+}
+
+pub struct AccountPolicy {
+    pub uid: str = ""
+    pub user_number: i64 = 0
+    pub account_status: str = "ACTIVE"
+    pub restricted_features: Vec<str> = []
+    pub custom_message: str = ""
+    pub restriction_reason: str = ""
+    pub suspension_expires_at_ms: i64 = 0
+    pub verification_required: bool = false
+    pub verification_reason: str = ""
+    pub pending_telegram_username: str = ""
+    pub telegram_linked: bool = false
+    pub telegram_id: str = ""
+    pub telegram_username: str = ""
+    pub bot_username: str = ""
+    pub auth_providers: Vec<str> = []
+    pub session_epoch: i64 = 1
+    pub issued_at_ms: i64 = 0
+    pub policy_ttl_sec: i64 = 900
+    pub offline_local_mode: bool = false
+}
+
+priv fn j_f64(v: view std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_f64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+priv fn j_i64(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(n) { return n }
+        if x.as_f64() is .Some(n) { return n.to_i64() }
+    }
+    fallback
+}
+
+pub fn std.json_read_bool(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(n) { return n }
+    }
+    fallback
+}
+
+/// Mirrors the Java `optNullable`: null, absent, empty and the text "null" all read as "".
+priv fn j_nullable(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(n) {
+            if n.len() > 0 && n != "null" { return n }
+        }
+    }
+    ""
+}
+
+priv fn j_str_list(v: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(x) {
+                if x.as_str() is .Some(n) {
+                    if n.len() > 0 { out.push(n) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_i64_str(s: str, fallback: i64) -> i64 {
+    std.text.parse_i64(s) catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+/// Parses `2026-02-03T04:05:06Z` (optionally with a fraction and +HH:MM offset) into epoch milliseconds; 0 on anything else.
+pub fn parse_instant_ms(text: str) -> i64 {
+    if text.len() < 20 { return 0 }
+    let dash1 = text.find("-") catch { std.NotFound { .. } => return 0 }
+    let dash2 = text.find_from("-", dash1 + 1) catch { std.NotFound { .. } => return 0 }
+    let t_at = text.find("T") catch { std.NotFound { .. } => return 0 }
+    if t_at < dash2 { return 0 }
+    let year = parse_i64_str(text[0..dash1], 0)
+    let month = parse_i64_str(text[dash1 + 1..dash2], 0)
+    let day = parse_i64_str(text[dash2 + 1..t_at], 0)
+    let colon1 = text.find_from(":", t_at) catch { std.NotFound { .. } => return 0 }
+    let colon2 = text.find_from(":", colon1 + 1) catch { std.NotFound { .. } => return 0 }
+    let hour = parse_i64_str(text[t_at + 1..colon1], 0)
+    let minute = parse_i64_str(text[colon1 + 1..colon2], 0)
+    let sec_end = std.text.find_byte_from(text, colon2 + 1) { b => b == '.' || b == 'Z' || b == '+' || b == '-' } ?? text.len()
+    let second = parse_i64_str(text[colon2 + 1..sec_end], 0)
+    if month < 1 || month > 12 || day < 1 || day > 31 { return 0 }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return 0 }
+    // Days since 1970-01-01 (Howard Hinnant's civil algorithm).
+    let y2 = if month <= 2 { year - 1 } else { year }
+    let era = y2 / 400
+    let yoe = y2 - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let ms = days * 86400000 + hour * 3600000 + minute * 60000 + second * 1000
+    if sec_end < text.len() && text.byte(sec_end) != 'Z' {
+        let zone = text[sec_end..text.len()]
+        if zone.len() >= 6 {
+            let sign: i64 = if zone.byte(0) == '-' { -1 } else { 1 }
+            let oh = parse_i64_str(zone[1..3], 0)
+            let om = parse_i64_str(zone[4..6], 0)
+            ms -= sign * (oh * 3600000 + om * 60000)
+        }
+    }
+    ms
+}
+
+pub fn AccountPolicy.local_offline(uid: str) -> AccountPolicy {
+    AccountPolicy {
+        uid: uid.clone(), user_number: 0, account_status: "ACTIVE"
+        restricted_features: ["cloud_sync"]
+        custom_message: "Offline local mode. Connect to the internet to verify Telegram."
+        restriction_reason: "", suspension_expires_at_ms: 0
+        verification_required: false, verification_reason: "", pending_telegram_username: ""
+        telegram_linked: false, telegram_id: "", telegram_username: "", bot_username: ""
+        auth_providers: ["offline_local"], session_epoch: 0
+        issued_at_ms: 0, policy_ttl_sec: OFFLINE_POLICY_TTL_SEC
+        offline_local_mode: true
+    }
+}
+
+pub fn AccountPolicy.local_banned_fallback(message: str) -> AccountPolicy {
+    // Java passes the same text to both fields when it is non-null, else fixed defaults.
+    let msg = if message.len() > 0 { message.clone() } else { "Your account has been disabled." }
+    let reason = if message.len() > 0 { message.clone() } else { "USER_DISABLED" }
+    AccountPolicy {
+        uid: "", user_number: 0, account_status: "BANNED"
+        restricted_features: []
+        custom_message: msg
+        restriction_reason: reason
+        suspension_expires_at_ms: 0
+        verification_required: false, verification_reason: "", pending_telegram_username: ""
+        telegram_linked: false, telegram_id: "", telegram_username: "", bot_username: ""
+        auth_providers: [], session_epoch: 0
+        issued_at_ms: 0, policy_ttl_sec: DEFAULT_POLICY_TTL_SEC
+        offline_local_mode: false
+    }
+}
+
+/// The comparison point for `isBannedOrSuspended`; the app package overrides this with the wall clock.
+pub fn policy_now_ms() -> i64 { 0 }
+
+pub fn AccountPolicy.banned(p: AccountPolicy) -> bool {
+    if p.account_status == "BANNED" { return true }
+    if p.account_status == "SUSPENDED" {
+        return p.suspension_expires_at_ms == 0 || p.suspension_expires_at_ms > policy_now_ms()
+    }
+    false
+}
+
+pub fn AccountPolicy.gate(p: AccountPolicy) -> GateState {
+    if p.banned() { return .RestrictedLock }
+    if p.offline_local_mode { return .Verified }
+    if p.telegram_linked {
+        return if p.verification_required { .RefreshRequired } else { .Verified }
+    }
+    .LinkRequired
+}
+
+pub fn AccountPolicy.verified(p: AccountPolicy) -> bool { p.gate() is .Verified }
+
+pub fn AccountPolicy.feature_allowed(p: AccountPolicy, feature: str) -> bool {
+    if p.banned() { return false }
+    if !p.offline_local_mode && (!p.telegram_linked || p.verification_required) { return false }
+    if p.offline_local_mode && feature == "cloud_sync" { return false }
+    for f in p.restricted_features {
+        if f == feature { return false }
+    }
+    true
+}
+
+pub fn AccountPolicy.display_message(p: AccountPolicy, fallback: str) -> str {
+    if p.custom_message.trim().len() > 0 { return p.custom_message.clone() }
+    if p.restriction_reason.trim().len() > 0 { return p.restriction_reason.clone() }
+    if p.verification_required && p.verification_reason.trim().len() > 0 { return p.verification_reason.clone() }
+    fallback.clone()
+}
+
+pub fn AccountPolicy.expired(p: AccountPolicy, now: i64) -> bool {
+    let ttl = if p.policy_ttl_sec <= 0 { DEFAULT_POLICY_TTL_SEC } else { p.policy_ttl_sec }
+    p.issued_at_ms > 0 && now - p.issued_at_ms > ttl * 1000
+}
+
+/// `AccountPolicy.fromJson` (absent fields fall back exactly like the Java version).
+pub fn policy_from_json(text: str) -> Option<AccountPolicy> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() { return .None }
+    .Some(AccountPolicy {
+        uid: j_nullable(root, "uid")
+        user_number: j_i64(root, "userNumber", 0)
+        account_status: j_nullable(root, "accountStatus")
+        restricted_features: j_str_list(root, "restrictedFeatures")
+        custom_message: j_nullable(root, "customMessage")
+        restriction_reason: j_nullable(root, "restrictionReason")
+        suspension_expires_at_ms: parse_instant_ms(j_nullable(root, "suspensionExpiresAt"))
+        verification_required: j_bool(root, "verificationRequired", false)
+        verification_reason: j_nullable(root, "verificationReason")
+        pending_telegram_username: j_nullable(root, "pendingTelegramUsername")
+        telegram_linked: j_bool(root, "telegramLinked", false)
+        telegram_id: j_nullable(root, "telegramId")
+        telegram_username: j_nullable(root, "telegramUsername")
+        bot_username: j_nullable(root, "botUsername")
+        auth_providers: j_str_list(root, "authProviders")
+        session_epoch: j_i64(root, "sessionEpoch", 1)
+        issued_at_ms: j_i64(root, "issuedAt", 0)
+        policy_ttl_sec: j_i64(root, "policyTtlSec", DEFAULT_POLICY_TTL_SEC)
+        offline_local_mode: false
+    })
+}
+
+/// AuthConfig.getWorkerBaseUrl: https only, trimmed of trailing slashes, default on anything else.
+pub fn normalize_worker_url(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("https://") { return DEFAULT_WORKER_URL }
+    let cut = t.len()
+    while cut > 0 && t.byte(cut - 1) == '/' {
+        cut -= 1
+    }
+    if cut == 0 { return DEFAULT_WORKER_URL }
+    t[0..cut].clone()
+}
+
+/// AuthConfig.getFallbackBotUsername: trim, strip one leading @, empty stays empty.
+pub fn normalize_bot_username(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() == 0 { return t.clone() }
+    if t.byte(0) == '@' { t[1..t.len()].clone() } else { t.clone() }
+}

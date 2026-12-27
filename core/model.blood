@@ -1,0 +1,626 @@
+/// Suki timeline model: projects, layers, keyframe tracks and their JSON form.
+/// This file is pure Blood (no host services) so it runs in the VM test engine too.
+namespace core
+
+pub const MIN_LEN: f32 = 0.04
+
+@derive(Copy, Eq)
+pub enum Interp { Linear, Hold, EaseIn, EaseOut, EaseInOut }
+
+pub fn Interp.label(i: Interp) -> str {
+    match i {
+        .Linear => "Linear"
+        .Hold => "Hold"
+        .EaseIn => "Ease In"
+        .EaseOut => "Ease Out"
+        .EaseInOut => "Ease In Out"
+    }
+}
+
+pub fn Interp.next(i: Interp) -> Interp {
+    match i {
+        .Linear => .EaseIn
+        .EaseIn => .EaseOut
+        .EaseOut => .EaseInOut
+        .EaseInOut => .Hold
+        .Hold => .Linear
+    }
+}
+
+pub fn Interp.code(i: Interp) -> u32 {
+    match i {
+        .Linear => 0
+        .Hold => 1
+        .EaseIn => 2
+        .EaseOut => 3
+        .EaseInOut => 4
+    }
+}
+
+pub fn interp_from_code(c: u32) -> Interp {
+    match c {
+        1 => .Hold
+        2 => .EaseIn
+        3 => .EaseOut
+        4 => .EaseInOut
+        _ => .Linear
+    }
+}
+
+pub fn clamp01(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// Eases a normalized 0..1 progress value.
+pub fn ease(t: f32, i: Interp) -> f32 {
+    let u = clamp01(t)
+    match i {
+        .Linear => u
+        .Hold => 0.0
+        .EaseIn => u * u
+        .EaseOut => 1.0 - (1.0 - u) * (1.0 - u)
+        .EaseInOut => if u < 0.5 { 2.0 * u * u } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - u) }
+    }
+}
+
+@derive(Copy)
+pub struct Key {
+    pub t: f32 = 0.0
+    pub v: f32 = 0.0
+    pub interp: Interp = .Linear
+}
+
+/// A sorted list of keyframes for one scalar property.
+pub struct Track { pub keys: Vec<Key> = [] }
+
+pub fn Track.new() -> Track { Track { keys: [] } }
+
+pub fn Track.constant(v: f32) -> Track {
+    Track { keys: [Key { t: 0.0, v, interp: .Linear }] }
+}
+
+pub fn Track.len(tr: Track) -> u64 { tr.keys.len() }
+
+pub fn Track.sort(mut tr: Track) {
+    let n = tr.keys.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let j = i
+        while j > 0 && tr.keys[j - 1].t > tr.keys[j].t {
+            tr.keys.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+/// Index of an existing key within a small tolerance, if any.
+pub fn Track.index_near(tr: Track, t: f32) -> Option<u64> {
+    for i in 0..tr.keys.len() {
+        let d = tr.keys[i].t - t
+        if d < 0.0015 && d > -0.0015 { return .Some(i) }
+    }
+    .None
+}
+
+/// Inserts a key, or replaces the value and easing of an existing key at the same time.
+pub fn Track.set_key(mut tr: Track, t: f32, v: f32, interp: Interp) {
+    if tr.index_near(t) is .Some(i) {
+        tr.keys[i].v = v
+        tr.keys[i].interp = interp
+        return
+    }
+    tr.keys.push(Key { t, v, interp })
+    tr.sort()
+}
+
+pub fn Track.remove_near(mut tr: Track, t: f32) -> bool {
+    if tr.index_near(t) is .Some(i) { return tr.remove_at(i) }
+    false
+}
+
+pub fn Track.remove_at(mut tr: Track, i: u64) -> bool {
+    if i >= tr.keys.len() { return false }
+    let _ = tr.keys.try_remove(i)
+    true
+}
+
+/// Samples the track at time `t`. Before the first key the first value holds, after the last key the last value holds.
+pub fn Track.value_at(tr: Track, t: f32) -> f32 {
+    let n = tr.keys.len()
+    if n == 0 { return 0.0 }
+    if t <= tr.keys[0].t { return tr.keys[0].v }
+    if t >= tr.keys[n - 1].t { return tr.keys[n - 1].v }
+    for i in 0..n - 1 {
+        let a = tr.keys[i]
+        let b = tr.keys[i + 1]
+        if t >= a.t && t <= b.t {
+            let span = b.t - a.t
+            if span <= 0.00001 { return b.v }
+            let u = ease((t - a.t) / span, a.interp)
+            return a.v + (b.v - a.v) * u
+        }
+    }
+    tr.keys[n - 1].v
+}
+
+/// Splits a track at `at` into the part before and the part from `at` on. Both parts hold the sampled value at the cut.
+pub fn Track.cut(tr: Track, at: f32) -> (Track, Track) {
+    let left = Track { keys: [] }
+    let right = Track { keys: [] }
+    let v = tr.value_at(at)
+    for k in tr.keys {
+        if k.t < at - 0.001 { left.keys.push(k) }
+        if k.t > at + 0.001 { right.keys.push(k) }
+    }
+    let ease_out: Interp = if tr.index_near(at) is .Some(i) { tr.keys[i].interp } else if left.keys.len() > 0 { left.keys[left.keys.len() - 1].interp } else { .Linear }
+    left.keys.push(Key { t: at, v, interp: ease_out })
+    right.keys.push(Key { t: at, v, interp: ease_out })
+    left.sort()
+    right.sort()
+    (left, right)
+}
+
+@derive(Copy, Eq)
+pub enum LayerKind { Video, Image, Text, Audio, Adjustment, Null }
+
+pub fn LayerKind.label(k: LayerKind) -> str {
+    match k {
+        .Video => "Video"
+        .Image => "Image"
+        .Text => "Text"
+        .Audio => "Audio"
+        .Adjustment => "Adjust"
+        .Null => "Null"
+    }
+}
+
+pub fn layer_kind_from_code(c: u32) -> LayerKind {
+    match c {
+        1 => .Image
+        2 => .Text
+        3 => .Audio
+        4 => .Adjustment
+        5 => .Null
+        _ => .Video
+    }
+}
+
+pub fn layer_kind_code(k: LayerKind) -> u32 {
+    match k {
+        .Video => 0
+        .Image => 1
+        .Text => 2
+        .Audio => 3
+        .Adjustment => 4
+        .Null => 5
+    }
+}
+
+pub fn kind_from_name(name: str) -> LayerKind {
+    if name == "Image" { .Image }
+    else if name == "Text" { .Text }
+    else if name == "Audio" { .Audio }
+    else if name == "Adjustment" { .Adjustment }
+    else if name == "Null" { .Null }
+    else { .Video }
+}
+
+pub const LAYER_TINTS: [u32; 6] = [0x5B8DEF, 0xF06C9B, 0x54D6A0, 0xF7B955, 0xA58BFA, 0x5AD1E6]
+
+pub fn layer_tint(id: u64) -> u32 { LAYER_TINTS[id % 6] }
+
+/// One timeline layer with transform tracks.
+pub struct Layer {
+    pub id: u64
+    pub name: str
+    pub kind: LayerKind = .Video
+    pub start: f32 = 0.0
+    pub end: f32 = 5.0
+    pub visible: bool = true
+    pub locked: bool = false
+    pub speed: f32 = 1.0
+    pub shutter_deg: f32 = 0.0
+    pub tint: u32 = 0x5B8DEF
+    pub opacity: Track
+    pub pos_x: Track
+    pub pos_y: Track
+    pub scale: Track
+    pub rotation: Track
+}
+
+pub fn Layer.new(id: u64, move name: str, kind: LayerKind) -> Layer {
+    let end: f32 = if kind == .Audio { 6.0 } else if kind == .Text { 4.0 } else { 5.0 }
+    Layer {
+        id, name, kind, start: 0.0, end, tint: layer_tint(id)
+        opacity: Track.constant(1.0)
+        pos_x: Track.constant(0.0)
+        pos_y: Track.constant(0.0)
+        scale: Track.constant(1.0)
+        rotation: Track.constant(0.0)
+    }
+}
+
+pub fn Layer.track(layer: Layer, prop: u32) -> Track {
+    match prop {
+        0 => layer.opacity.clone()
+        1 => layer.pos_x.clone()
+        2 => layer.pos_y.clone()
+        3 => layer.scale.clone()
+        4 => layer.rotation.clone()
+        _ => layer.opacity.clone()
+    }
+}
+
+pub fn Layer.value_at(layer: Layer, prop: u32, t: f32) -> f32 {
+    let raw = layer.track(prop).value_at(t)
+    match prop {
+        0 => clamp01(raw)
+        3 => if raw < 0.01 { 0.01 } else if raw > 8.0 { 8.0 } else { raw }
+        1 | 2 => if raw < -400.0 { -400.0 } else if raw > 400.0 { 400.0 } else { raw }
+        _ => raw
+    }
+}
+
+pub fn Layer.set_key(mut layer: Layer, prop: u32, t: f32, v: f32, interp: Interp) {
+    let clamped = match prop {
+        0 => clamp01(v)
+        3 => if v < 0.01 { 0.01 } else if v > 8.0 { 8.0 } else { v }
+        1 | 2 => if v < -400.0 { -400.0 } else if v > 400.0 { 400.0 } else { v }
+        _ => v
+    }
+    match prop {
+        0 => layer.opacity.set_key(t, clamped, interp)
+        1 => layer.pos_x.set_key(t, clamped, interp)
+        2 => layer.pos_y.set_key(t, clamped, interp)
+        3 => layer.scale.set_key(t, clamped, interp)
+        4 => layer.rotation.set_key(t, clamped, interp)
+        _ => layer.opacity.set_key(t, clamped, interp)
+    }
+}
+
+/// Adds a key at `t` holding the current sampled value, if the property has no key there yet.
+pub fn Layer.toggle_key(mut layer: Layer, prop: u32, t: f32) -> bool {
+    if layer.track(prop).index_near(t) is .Some(i) {
+        let _ = layer.remove_key(prop, i)
+        return false
+    }
+    let v = layer.value_at(prop, t)
+    layer.set_key(prop, t, v, .Linear)
+    true
+}
+
+pub fn Layer.remove_key(mut layer: Layer, prop: u32, i: u64) -> bool {
+    match prop {
+        0 => layer.opacity.remove_at(i)
+        1 => layer.pos_x.remove_at(i)
+        2 => layer.pos_y.remove_at(i)
+        3 => layer.scale.remove_at(i)
+        4 => layer.rotation.remove_at(i)
+        _ => false
+    }
+}
+
+pub fn Layer.remove_key_near(mut layer: Layer, prop: u32, t: f32) -> bool {
+    match prop {
+        0 => layer.opacity.remove_near(t)
+        1 => layer.pos_x.remove_near(t)
+        2 => layer.pos_y.remove_near(t)
+        3 => layer.scale.remove_near(t)
+        4 => layer.rotation.remove_near(t)
+        _ => false
+    }
+}
+
+/// Range of the layer at time `t`, 0..1 (fade by opacity, 0 outside the layer).
+pub fn Layer.coverage(layer: Layer, t: f32) -> f32 {
+    if !layer.visible || t < layer.start || t > layer.end { return 0.0 }
+    layer.value_at(0, t)
+}
+
+pub fn prop_label(prop: u32) -> str {
+    match prop {
+        0 => "Opacity"
+        1 => "Position X"
+        2 => "Position Y"
+        3 => "Scale"
+        4 => "Rotation"
+        _ => "Opacity"
+    }
+}
+
+pub fn prop_short(prop: u32) -> str {
+    match prop {
+        0 => "Opacity"
+        1 => "X"
+        2 => "Y"
+        3 => "Scale"
+        4 => "Rotate"
+        _ => "Opacity"
+    }
+}
+
+pub fn prop_unit(prop: u32) -> str {
+    match prop {
+        0 => "%"
+        1 => "px"
+        2 => "px"
+        3 => "x"
+        4 => "deg"
+        _ => ""
+    }
+}
+
+/// Formats a property value with its natural unit.
+pub fn format_value(prop: u32, v: f32) -> str {
+    match prop {
+        0 => "${(v * 100.0).round().to_i64()}%"
+        1 | 2 => "${v.round().to_i64()} px"
+        3 => "${std.text.fmt_f32_fixed(v, 2)}x"
+        4 => "${v.round().to_i64()} deg"
+        _ => "${v}"
+    }
+}
+
+/// The editing project: settings, the timeline duration, layers and the playhead.
+pub struct Project {
+    pub name: str = "Untitled"
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: f32 = 30.0
+    pub duration: f32 = 10.0
+    pub layers: Vec<Layer> = []
+    pub next_id: u64 = 1
+    pub selected: u64 = 0
+    pub playhead: f32 = 0.0
+    pub wave_sharpness: f32 = 0.0
+    pub wave_amount: f32 = 0.4
+    pub wave_speed: f32 = 1.0
+    pub motion_shutter: f32 = 0.0
+    pub motion_samples: u32 = 8
+    pub version: u32 = 2
+}
+
+pub fn Project.new() -> Project { Project {} }
+
+/// A small ready-made project shown on first launch.
+pub fn Project.demo() -> Project {
+    let p = Project { name: "Moonlit Edit", duration: 10.0, fps: 30.0 }
+    let bg = p.add_layer("Night Gradient", .Adjustment)
+    let title = p.add_layer("Title - Tsuki", .Text)
+    let clip = p.add_layer("Moon Clip", .Video)
+    let i = 0
+    while i < p.layers.len() {
+        if p.layers[i].id == bg {
+            p.layers[i].start = 0.0
+            p.layers[i].end = 10.0
+        } else if p.layers[i].id == title {
+            p.layers[i].start = 0.5
+            p.layers[i].end = 6.0
+            p.layers[i].opacity = Track { keys: [Key { t: 0.5, v: 0.0, interp: .EaseOut }, Key { t: 1.6, v: 1.0, interp: .Linear }, Key { t: 5.0, v: 1.0, interp: .EaseIn }, Key { t: 6.0, v: 0.0, interp: .Linear }] }
+            p.layers[i].pos_x = Track { keys: [Key { t: 0.5, v: -120.0, interp: .EaseOut }, Key { t: 1.6, v: 0.0, interp: .Linear }, Key { t: 6.0, v: 0.0, interp: .Linear }] }
+            p.layers[i].pos_y = Track.constant(-40.0)
+            p.layers[i].scale = Track { keys: [Key { t: 0.5, v: 0.86, interp: .EaseOut }, Key { t: 1.6, v: 1.0, interp: .Linear }, Key { t: 6.0, v: 1.04, interp: .Linear }] }
+        } else if p.layers[i].id == clip {
+            p.layers[i].start = 0.0
+            p.layers[i].end = 8.0
+            p.layers[i].pos_x = Track { keys: [Key { t: 0.0, v: -60.0, interp: .EaseInOut }, Key { t: 4.0, v: 60.0, interp: .EaseInOut }, Key { t: 8.0, v: -20.0, interp: .Linear }] }
+            p.layers[i].pos_y = Track.constant(10.0)
+            p.layers[i].scale = Track { keys: [Key { t: 0.0, v: 1.0, interp: .Linear }, Key { t: 4.0, v: 1.08, interp: .Linear }, Key { t: 8.0, v: 1.0, interp: .Linear }] }
+            p.layers[i].opacity = Track { keys: [Key { t: 0.0, v: 1.0, interp: .Linear }, Key { t: 7.2, v: 1.0, interp: .EaseOut }, Key { t: 8.0, v: 0.0, interp: .Linear }] }
+            p.layers[i].rotation = Track { keys: [Key { t: 0.0, v: -3.0, interp: .EaseInOut }, Key { t: 8.0, v: 3.0, interp: .Linear }] }
+        }
+        i += 1
+    }
+    p.selected = clip
+    p.playhead = 1.2
+    p.wave_sharpness = 0.35
+    p.wave_amount = 0.5
+    p.wave_speed = 1.0
+    p.motion_shutter = 120.0
+    p
+}
+
+pub fn Project.find_layer(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.layers.len() {
+        if p.layers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Project.index(p: Project) -> u64 {
+    match p.find_layer(p.selected) {
+        .Some(i) => i
+        .None => 0
+    }
+}
+
+pub fn Project.selected_layer(p: Project) -> Option<Layer> {
+    match p.find_layer(p.selected) {
+        .Some(i) => .Some(p.layers[i].clone())
+        .None => .None
+    }
+}
+
+pub fn Project.total_frames(p: Project) -> u64 {
+    let f = (p.duration * p.fps).round()
+    if f < 1.0 { 1 } else { f.to_u64() }
+}
+
+pub fn Project.set_playhead(mut p: Project, t: f32) {
+    p.playhead = if t < 0.0 { 0.0 } else if t > p.duration { p.duration } else { t }
+}
+
+pub fn Project.select(mut p: Project, id: u64) {
+    if p.find_layer(id) is .Some(_) { p.selected = id }
+}
+
+pub fn Project.add_layer(mut p: Project, name: str, kind: LayerKind) -> u64 {
+    let id = p.next_id
+    p.next_id += 1
+    let layer = Layer.new(id, name.clone(), kind)
+    layer.start = 0.0
+    layer.end = if p.duration > 1.0 { 5.0 } else { p.duration }
+    if layer.end > p.duration { layer.end = p.duration }
+    p.layers.push(layer)
+    p.selected = id
+    id
+}
+
+pub fn Project.remove_layer(mut p: Project, id: u64) -> bool {
+    if p.find_layer(id) is .Some(i) {
+        let kept: Vec<Layer> = []
+        for j in 0..p.layers.len() {
+            if j != i { kept.push(p.layers[j].clone()) }
+        }
+        p.layers = kept
+        if p.selected == id {
+            p.selected = if p.layers.len() == 0 { 0 } else if i >= p.layers.len() { p.layers[p.layers.len() - 1].id } else { p.layers[i].id }
+        }
+        return true
+    }
+    false
+}
+
+pub fn Project.select_index(mut p: Project, i: u64) {
+    if i < p.layers.len() { p.selected = p.layers[i].id }
+}
+
+pub fn Project.duplicate_layer(mut p: Project, id: u64) -> u64 {
+    if p.find_layer(id) is .Some(i) {
+        let copy = p.layers[i].clone()
+        let new_id = p.next_id
+        p.next_id += 1
+        let dup = copy
+        dup.id = new_id
+        dup.name = "${dup.name} copy"
+        dup.tint = layer_tint(new_id)
+        p.layers.push(dup)
+        p.selected = new_id
+        return new_id
+    }
+    0
+}
+
+pub fn Project.move_layer(mut p: Project, from: u64, to: u64) {
+    let n = p.layers.len()
+    if from >= n || to >= n || from == to { return }
+    let moving = p.layers[from].clone()
+    let kept: Vec<Layer> = []
+    for j in 0..n {
+        if j != from { kept.push(p.layers[j].clone()) }
+    }
+    p.layers = kept
+    p.layers.push(moving)
+    let j0 = p.layers.len() - 1
+    let j = j0
+    while j > to {
+        p.layers.swap(j, j - 1)
+        j -= 1
+    }
+}
+
+/// Splits a layer at `at` seconds into two layers that share the same animation across the cut.
+pub fn Project.split_layer(mut p: Project, id: u64, at: f32) -> bool {
+    let idx = match p.find_layer(id) {
+        .Some(i) => i
+        .None => return false
+    }
+    let src = p.layers[idx].clone()
+    if at <= src.start + MIN_LEN || at >= src.end - MIN_LEN { return false }
+    let (lo, ro) = src.opacity.cut(at)
+    let (lx, rx) = src.pos_x.cut(at)
+    let (ly, ry) = src.pos_y.cut(at)
+    let (ls, rs) = src.scale.cut(at)
+    let (lr, rr) = src.rotation.cut(at)
+    let new_id = p.next_id
+    p.next_id += 1
+    let left = Layer { id: src.id, name: src.name.clone(), start: src.start, end: at, opacity: lo, pos_x: lx, pos_y: ly, scale: ls, rotation: lr, ..src }
+    let right = Layer { id: new_id, name: "${src.name} B", start: at, end: src.end, tint: layer_tint(new_id), opacity: ro, pos_x: rx, pos_y: ry, scale: rs, rotation: rr, ..src }
+    p.layers[idx] = left
+    p.layers.push(right)
+    let j = p.layers.len() - 1
+    while j > idx + 1 {
+        p.layers.swap(j, j - 1)
+        j -= 1
+    }
+    p.selected = id
+    true
+}
+
+/// Moves or trims the bounds of a layer, keeping them inside the project and ordered.
+pub fn Project.set_bounds(mut p: Project, id: u64, start: f32, end: f32) {
+    if p.find_layer(id) is .Some(i) {
+        let s = if start < 0.0 { 0.0 } else if start > p.duration - MIN_LEN { p.duration - MIN_LEN } else { start }
+        let e = if end > p.duration { p.duration } else if end < s + MIN_LEN { s + MIN_LEN } else { end }
+        p.layers[i].start = s
+        p.layers[i].end = e
+    }
+}
+
+/// Adds or removes a keyframe on a project layer at time `t`. Returns true when a key was added.
+pub fn Project.toggle_key(mut p: Project, id: u64, prop: u32, t: f32) -> bool {
+    if p.find_layer(id) is .Some(i) { return p.layers[i].toggle_key(prop, t) }
+    false
+}
+
+pub fn Project.set_key(mut p: Project, id: u64, prop: u32, t: f32, v: f32, interp: Interp) -> bool {
+    if p.find_layer(id) is .Some(i) {
+        p.layers[i].set_key(prop, t, v, interp)
+        return true
+    }
+    false
+}
+
+pub fn Project.toggle_visible(mut p: Project, id: u64) {
+    if p.find_layer(id) is .Some(i) { p.layers[i].visible = !p.layers[i].visible }
+}
+
+pub fn Project.toggle_lock(mut p: Project, id: u64) {
+    if p.find_layer(id) is .Some(i) { p.layers[i].locked = !p.layers[i].locked }
+}
+
+pub fn Project.set_speed(mut p: Project, id: u64, speed: f32) {
+    if p.find_layer(id) is .Some(i) {
+        p.layers[i].speed = if speed < 0.25 { 0.25 } else if speed > 4.0 { 4.0 } else { speed }
+    }
+}
+
+/// Index of the top-most visible layer that covers the playhead, if any.
+pub fn Project.top_layer_at(p: Project, t: f32) -> Option<u64> {
+    let i = p.layers.len()
+    while i > 0 {
+        i -= 1
+        if p.layers[i].coverage(t) > 0.001 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Project.key_count(p: Project) -> u64 {
+    let n: u64 = 0
+    for layer in p.layers {
+        n += layer.opacity.len() + layer.pos_x.len() + layer.pos_y.len() + layer.scale.len() + layer.rotation.len()
+    }
+    n
+}
+
+pub fn Project.step_playhead(mut p: Project, delta: i64) -> f32 {
+    let fps = if p.fps < 1.0 { 1.0 } else { p.fps }
+    let last = p.total_frames().to_i64()
+    let idx = (p.playhead * fps).round().to_i64() + delta
+    if idx < 0 { idx = 0 }
+    if idx > last { idx = last }
+    p.playhead = idx.to_f32() / fps
+    p.playhead
+}
+
+pub fn Project.timecode(p: Project) -> str {
+    let fps_i: i64 = if p.fps < 1.0 { 1 } else { p.fps.round().to_i64() }
+    let fit = (p.playhead * fps_i.to_f32() + 0.0001).floor().to_i64()
+    if fit < 0 { fit = 0 }
+    let frame = fit % fps_i
+    let total_sec = fit / fps_i
+    let m = total_sec / 60
+    let s = total_sec % 60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    let ff = if frame < 10 { "0$frame" } else { "$frame" }
+    "$mm:$ss:$ff"
+}

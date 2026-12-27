@@ -1,0 +1,105 @@
+namespace core
+
+test "playback: transport plays, pauses and ticks" {
+    let p = Project.demo()
+    let tr = Transport.new()
+    p.set_playhead(1.0)
+    tr.play(mut p)
+    assert tr.playing == true
+    tr.tick(mut p, 0.5)
+    assert p.playhead == 1.5
+    tr.pause()
+    assert tr.playing == false
+    tr.tick(mut p, 0.5)
+    assert p.playhead == 1.5
+    tr.toggle(mut p)
+    assert tr.playing == true
+    tr.tick(mut p, 0.0)
+    assert p.playhead == 1.5
+}
+
+test "playback: looping wraps and non-looping stops at the end" {
+    let p = Project.demo()
+    p.duration = 2.0
+    p.set_playhead(1.9)
+    let tr = Transport.new()
+    tr.play(mut p)
+    tr.tick(mut p, 0.2)
+    assert p.playhead > 0.09 && p.playhead < 0.11
+    assert tr.playing == true
+    tr.loop_on = false
+    p.set_playhead(1.9)
+    tr.tick(mut p, 0.2)
+    assert p.playhead == 2.0
+    assert tr.playing == false
+    tr.play(mut p)
+    assert p.playhead == 0.0
+    assert tr.playing == true
+}
+
+test "playback: scrubbing pauses playback and seek pauses it" {
+    let p = Project.demo()
+    let tr = Transport.new()
+    p.set_playhead(1.0)
+    tr.play(mut p)
+    tr.scrub_begin(mut p, 4.0)
+    assert tr.playing == false
+    assert tr.scrubbing == true
+    assert tr.paused_by_scrub == true
+    assert p.playhead == 4.0
+    tr.tick(mut p, 1.0)
+    assert p.playhead == 4.0
+    tr.scrub_move(mut p, 12.0)
+    assert p.playhead == 10.0
+    tr.scrub_move(mut p, -3.0)
+    assert p.playhead == 0.0
+    tr.scrub_end()
+    assert tr.scrubbing == false
+    assert tr.paused_by_scrub == false
+    tr.play(mut p)
+    tr.scrub_begin(mut p, 2.0)
+    assert tr.paused_by_scrub == true
+    tr.scrub_end()
+    assert tr.playing == false
+}
+
+test "playback: skip buttons debounce and respect jog mode" {
+    let p = Project.demo()
+    let tr = Transport.new()
+    p.set_playhead(0.5)
+    assert tr.skip_click(mut p, 100, true) == true
+    assert p.playhead > 1.49 && p.playhead < 1.51
+    // Too soon: ignored.
+    assert tr.skip_click(mut p, 120, true) == false
+    assert p.playhead > 1.49 && p.playhead < 1.51
+    assert tr.skip_click(mut p, 130, false) == true
+    assert p.playhead > 0.49 && p.playhead < 0.51
+    // Jog mode steps single frames regardless of the playhead fraction.
+    assert tr.toggle_jog() == true
+    assert tr.jog == true
+    p.fps = 30.0
+    p.set_playhead(1.0)
+    assert tr.skip_click(mut p, 1000, true) == true
+    assert p.timecode() == "00:01:01"
+    assert tr.skip_click(mut p, 1100, false) == true
+    assert p.timecode() == "00:01:00"
+    assert jog_banner(true) == "Frame-Step Jog Mode: ON"
+    assert jog_banner(false) == "Frame-Step Jog Mode: OFF"
+}
+
+test "playback: frame steps clamp at both ends" {
+    let p = Project.demo()
+    p.set_playhead(0.0)
+    assert p.step_playhead(-5) == 0.0
+    let r = p.step_playhead(3)
+    assert r > 0.099 && r < 0.101
+    p.set_playhead(10.0)
+    assert p.step_playhead(1) == 10.0
+    assert p.step_playhead(-1) < 10.0
+    goto_frame(mut p, 30)
+    assert p.playhead == 1.0
+    goto_frame(mut p, -10)
+    assert p.playhead == 0.0
+    goto_frame(mut p, 100000)
+    assert p.playhead == 10.0
+}

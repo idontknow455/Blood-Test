@@ -1,0 +1,110 @@
+namespace core
+
+test "effects: sharpness clamps and deadzone" {
+    assert clamp_sharpness(0.4) == 0.4
+    assert clamp_sharpness(3.0) == 1.0
+    assert clamp_sharpness(-9.0) == -1.0
+    let nan = 0.0 / 0.0
+    assert clamp_sharpness(nan) == 0.0
+    assert clamp_sharpness(1.0 / 0.0) == 0.0
+    // Width 200, radius 12: usable span 176 starting at 12.
+    assert compute_sharpness_from_touch_x(100.0, 0.0, 200.0, 12.0) == 0.0
+    assert compute_sharpness_from_touch_x(12.0, 0.0, 200.0, 12.0) == -1.0
+    assert compute_sharpness_from_touch_x(188.0, 0.0, 200.0, 12.0) == 1.0
+    assert compute_sharpness_from_touch_x(188.0, 0.0, 200.0, 12.0) == 1.0
+    assert compute_sharpness_from_touch_x(-50.0, 0.0, 200.0, 12.0) == -1.0
+    assert compute_sharpness_from_touch_x(500.0, 0.0, 200.0, 12.0) == 1.0
+    // 100 is dead centre; 3px off centre moves 0.034 < 0.035 and stays zero.
+    assert compute_sharpness_from_touch_x(103.0, 0.0, 200.0, 12.0) == 0.0
+    assert compute_sharpness_from_touch_x(97.0, 0.0, 200.0, 12.0) == 0.0
+    assert compute_sharpness_from_touch_x(106.0, 0.0, 200.0, 12.0) > 0.03
+    assert compute_sharpness_from_touch_x(94.0, 0.0, 200.0, 12.0) < -0.03
+    assert compute_sharpness_screen_x(0.0, 0.0, 200.0, 12.0) == 100.0
+    assert compute_sharpness_screen_x(1.0, 0.0, 200.0, 12.0) == 188.0
+    assert compute_sharpness_screen_x(-1.0, 0.0, 200.0, 12.0) == 12.0
+    assert compute_sharpness_screen_x(5.0, 0.0, 200.0, 12.0) == 188.0
+}
+
+test "effects: oscillate amplitude is bounded and periodic" {
+    // Flat wave at phase 0 and phase 1 is zero for any sharpness.
+    assert eval_oscillate(1.0, 0.0, 0.0, 1.0) == 0.0
+    assert eval_oscillate(1.0, 2.0, 0.0, 1.0) == 0.0
+    assert eval_oscillate(1.0, 0.0, 0.6, 1.0) == 0.0
+    // Peak amplitude at phase 1 for the pure cosine case.
+    let peak = eval_oscillate(2.0, 1.0, 0.0, 1.0)
+    assert peak > 1.999 && peak < 2.001
+    // Every sample stays within 0..amp.
+    let ph: f32 = 0.0
+    while ph < 2.0 {
+        let v0 = eval_oscillate(1.5, ph, 0.0, 1.0)
+        let v1 = eval_oscillate(1.5, ph, 0.35, 1.0)
+        let v2 = eval_oscillate(1.5, ph, -0.8, 1.0)
+        assert v0 >= -0.0001 && v0 <= 1.5001
+        assert v1 >= -0.0001 && v1 <= 1.5001
+        assert v2 >= -0.0001 && v2 <= 1.5001
+        ph += 0.07
+    }
+    // Sharpness makes the pulse smaller at the midpoint than the cosine.
+    assert eval_oscillate(1.0, 0.5, 0.9, 1.0) < eval_oscillate(1.0, 0.5, 0.0, 1.0)
+    // Cycles scale phase.
+    let a = eval_oscillate(1.0, 0.5, 0.0, 1.0)
+    let b = eval_oscillate(1.0, 0.25, 0.0, 2.0)
+    assert (a - b) < 0.0001 && (b - a) < 0.0001
+}
+
+test "effects: sharpness label and handles" {
+    assert format_sharpness_label(0.35) == "Sharpness  +35%"
+    assert format_sharpness_label(-0.2) == "Sharpness  -20%"
+    assert format_sharpness_label(0.0) == "Sharpness  0%"
+    assert format_sharpness_label(4.0) == "Sharpness  +100%"
+    assert format_sharpness_label(0.0001) == "Sharpness  0%"
+    // (right, left, drag x, both visible)
+    assert pick_closest_handle(10.0, 40.0, 20.0, false) == 5
+    assert pick_closest_handle(40.0, 10.0, 20.0, true) == 4
+    assert pick_closest_handle(10.0, 40.0, 20.0, true) == 3
+    assert pick_closest_handle(40.0, 30.0, 50.0, true) == 4
+    assert pick_closest_handle(40.0, 30.0, 20.0, true) == 5
+    assert pick_closest_handle(10.0, 40.0, 50.0, false) == 4
+    assert resolve_oscillate_y_max(false, 0.5) == 0.5
+    assert resolve_oscillate_y_max(true, 0.5) == 1.18
+    assert resolve_oscillate_y_max(true, 1.5) == 1.5
+    assert resolve_sample_count(false, 0.5, 32) == 32
+    assert resolve_sample_count(true, 0.0005, 32) == 32
+    assert resolve_sample_count(true, 0.5, 32) == 240
+    assert resolve_sample_count(true, -0.5, 32) == 240
+}
+
+test "effects: motion blur samples and shutter" {
+    let p = Project.new()
+    p.motion_shutter = 180.0
+    p.motion_samples = 8
+    p.fps = 30.0
+    assert motion_sample_count(p) == 8
+    assert motion_blur_active(p) == true
+    assert shutter_ms(180.0, 30.0) == 16.6667 || (shutter_ms(180.0, 30.0) > 16.6 && shutter_ms(180.0, 30.0) < 16.7)
+    assert shutter_ms(360.0, 30.0) > 33.3 && shutter_ms(360.0, 30.0) < 33.4
+    assert shutter_ms(0.0, 30.0) == 0.0
+    assert shutter_ms(720.0, 30.0) == shutter_ms(360.0, 30.0)
+    p.motion_samples = 500
+    assert motion_sample_count(p) == 64
+    p.motion_samples = 0
+    assert motion_sample_count(p) == 1
+    assert motion_blur_active(p) == false
+    p.motion_samples = 5
+    let offsets = motion_sample_offsets(180.0, 30.0, 5)
+    assert offsets.len() == 5
+    assert offsets[0] < 0.0
+    assert offsets[2] == 0.0
+    assert offsets[4] > 0.0
+    assert offsets[0] < offsets[1] && offsets[1] < offsets[2] && offsets[2] < offsets[3]
+    let single = motion_sample_offsets(180.0, 30.0, 1)
+    assert single.len() == 1
+    assert single[0] == 0.0
+    let l = Layer.new(1, "Clip", .Video)
+    p.motion_shutter = 120.0
+    assert layer_shutter_deg(l, p) == 120.0
+    l.shutter_deg = 90.0
+    assert layer_shutter_deg(l, p) == 90.0
+    assert layer_shutter_ms(l, p) > 8.3 && layer_shutter_ms(l, p) < 8.4
+    assert layer_motion_blur_active(l, p) == true
+}

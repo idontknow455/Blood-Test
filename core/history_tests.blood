@@ -1,0 +1,50 @@
+﻿namespace core
+
+test "history: undo and redo restore snapshots" {
+    let p = Project.demo()
+    let h = History.new()
+    assert h.can_undo() == false
+    assert h.can_redo() == false
+    h.push(p)
+    p.add_layer("Second", .Image)
+    let count = p.layers.len()
+    assert count == 4
+    assert h.can_undo() == true
+    assert h.undo(mut p) == true
+    assert p.layers.len() == 3
+    assert h.can_undo() == false
+    assert h.can_redo() == true
+    assert h.undo(mut p) == false
+    assert h.redo(mut p) == true
+    assert p.layers.len() == 4
+    assert h.can_redo() == false
+    assert h.redo(mut p) == false
+}
+
+test "history: a new edit clears redo and the limit trims the oldest snapshot" {
+    let p = Project.demo()
+    let h = History.new()
+    h.limit = 2
+    h.push(p)
+    p.add_layer("A", .Text)
+    h.push(p)
+    p.add_layer("B", .Text)
+    h.push(p)
+    p.add_layer("C", .Text)
+    assert h.undo_stack.len() == 2
+    assert h.undo(mut p) == true
+    assert p.layers.len() == 5
+    assert h.can_redo() == true
+    h.push(p)
+    assert h.can_redo() == false
+    p.add_layer("D", .Text)
+    assert h.undo(mut p) == true
+    assert p.layers.len() == 5
+    assert h.undo(mut p) == true
+    assert p.layers.len() == 4
+    // Oldest snapshot was trimmed, so only two undo steps exist.
+    assert h.undo(mut p) == false
+    h.clear()
+    assert h.can_undo() == false
+    assert h.can_redo() == false
+}

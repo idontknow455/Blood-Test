@@ -1,0 +1,260 @@
+/// Export presets, deterministic render-cache keys and the export job state machine.
+/// The actual H.264/AAC encoding lives in the Android media layer; this module owns the
+/// scheduling, progress, cancellation and cache bookkeeping around it.
+namespace core
+
+pub struct ExportPreset {
+    pub id: str = "1080p30"
+    pub label: str = "1080p ?? 30 fps"
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: f32 = 30.0
+    pub bitrate_kbps: u32 = 12000
+}
+
+pub fn export_presets() -> Vec<ExportPreset> {
+    let out: Vec<ExportPreset> = []
+    out.push(ExportPreset { id: "720p30", label: "720p ?? 30 fps", width: 1280, height: 720, fps: 30.0, bitrate_kbps: 6000 })
+    out.push(ExportPreset { id: "1080p30", label: "1080p ?? 30 fps", width: 1920, height: 1080, fps: 30.0, bitrate_kbps: 12000 })
+    out.push(ExportPreset { id: "1080p60", label: "1080p ?? 60 fps", width: 1920, height: 1080, fps: 60.0, bitrate_kbps: 18000 })
+    out.push(ExportPreset { id: "4k30", label: "4K ?? 30 fps", width: 3840, height: 2160, fps: 30.0, bitrate_kbps: 45000 })
+    out.push(ExportPreset { id: "square", label: "Square ?? 30 fps", width: 1080, height: 1080, fps: 30.0, bitrate_kbps: 8000 })
+    out
+}
+
+pub fn preset_by_id(id: str) -> ExportPreset {
+    for p in export_presets() {
+        if p.id == id { return p.clone() }
+    }
+    ExportPreset {}
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let bytes: [u8] = text
+    let digest = std.crypto.sha256(bytes)
+    let raw: Vec<u8> = []
+    for b in digest { raw.push(b) }
+    std.text.to_hex(raw)
+}
+
+/// Canonical cache key for rendering a project with a preset. UI-only fields (playhead, selection,
+/// id counter) are normalised away so scrubbing or selecting a layer does not invalidate the cache.
+pub fn export_cache_key(p: Project, preset_id: str) -> str {
+    let copy = p.clone()
+    copy.playhead = 0.0
+    copy.selected = 0
+    copy.next_id = 0
+    let preset = preset_by_id(preset_id)
+    let payload = "tsuki-export-v1|${preset.id}|${preset.width}x${preset.height}@${preset.fps.to_i64()}|${project_to_json(copy)}"
+    sha256_hex(payload)
+}
+
+pub fn short_key(key: str) -> str {
+    if key.len() <= 12 { return key.clone() }
+    key[0..12].clone()
+}
+
+@derive(Copy, Eq)
+pub enum ExportState { Idle, Preparing, Rendering, Finalizing, Done, Cancelled, Failed }
+
+pub fn ExportState.label(s: ExportState) -> str {
+    match s {
+        .Idle => "Idle"
+        .Preparing => "Preparing"
+        .Rendering => "Rendering"
+        .Finalizing => "Finalizing"
+        .Done => "Done"
+        .Cancelled => "Cancelled"
+        .Failed => "Failed"
+    }
+}
+
+pub struct ExportJob {
+    pub state: ExportState = .Idle
+    pub preset_id: str = "1080p30"
+    pub preset_label: str = "1080p ?? 30 fps"
+    pub cache_key: str = ""
+    pub total_frames: u64 = 0
+    pub done_frames: u64 = 0
+    pub elapsed_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    /// Simulated encoding speed in frames per second (the media layer reports real progress instead).
+    pub render_fps: u64 = 24
+    pub used_cache: bool = false
+    pub message: str = "Ready to export"
+}
+
+pub fn ExportJob.new(p: Project, preset_id: str) -> ExportJob {
+    let preset = preset_by_id(preset_id)
+    let total = (p.duration * preset.fps).round().to_i64()
+    let frames: u64 = if total < 1 { 1 } else { total.to_u64() }
+    ExportJob {
+        preset_id: preset.id.clone()
+        preset_label: preset.label.clone()
+        cache_key: export_cache_key(p, preset_id)
+        total_frames: frames
+        message: "Ready to export"
+    }
+}
+
+pub fn ExportJob.progress(job: ExportJob) -> u32 {
+    if job.total_frames == 0 { return 0 }
+    if job.done_frames >= job.total_frames { return 100 }
+    ((job.done_frames * 100) / job.total_frames).to_u32()
+}
+
+pub fn ExportJob.is_running(job: ExportJob) -> bool {
+    match job.state {
+        .Preparing | .Rendering | .Finalizing => true,
+        _ => false
+    }
+}
+
+/// Starts a fresh export. A cache hit finishes immediately without rendering.
+pub fn ExportJob.begin(mut job: ExportJob, cache_hit: bool) {
+    job.done_frames = 0
+    job.elapsed_ms = 0
+    job.used_cache = cache_hit
+    if cache_hit {
+        job.done_frames = job.total_frames
+        job.state = .Done
+        job.message = "Served from cache"
+    } else {
+        job.state = .Preparing
+        job.message = "Preparing render"
+    }
+}
+
+/// Advances a running export by `dt_ms` milliseconds. Returns true while more work remains.
+pub fn ExportJob.tick(mut job: ExportJob, dt_ms: i64) -> bool {
+    if job.state == .Preparing {
+        job.state = .Rendering
+        job.message = "Rendering frames"
+    }
+    if job.state != .Rendering { return false }
+    let step_ms = if dt_ms < 0 { 0 } else { dt_ms }
+    job.elapsed_ms += step_ms
+    let rate = if job.render_fps < 1 { 1 } else { job.render_fps }
+    let frames = (step_ms.to_u64() * rate) / 1000
+    job.done_frames += frames
+    if job.done_frames >= job.total_frames {
+        job.done_frames = job.total_frames
+        job.state = .Finalizing
+        job.message = "Finalizing MP4"
+        return true
+    }
+    job.message = "Rendering frame ${job.done_frames} / ${job.total_frames}"
+    true
+}
+
+/// Second tick stage: Finalizing completes on the next call after rendering reached 100 %.
+pub fn ExportJob.finish_tick(mut job: ExportJob) {
+    if job.state == .Finalizing {
+        job.state = .Done
+        job.message = "Export complete"
+    }
+}
+
+pub fn ExportJob.cancel(mut job: ExportJob) {
+    if job.is_running() {
+        job.state = .Cancelled
+        job.message = "Export cancelled"
+    }
+}
+
+pub fn ExportJob.fail(mut job: ExportJob, reason: str) {
+    if job.state == .Done || job.state == .Cancelled { return }
+    job.state = .Failed
+    job.message = reason.clone()
+}
+
+/// Estimated remaining time in milliseconds at the job's simulated render rate.
+pub fn ExportJob.eta_ms(job: ExportJob) -> i64 {
+    if job.state != .Rendering && job.state != .Preparing { return 0 }
+    let left = if job.done_frames >= job.total_frames { 0 } else { job.total_frames - job.done_frames }
+    let rate = if job.render_fps < 1 { 1 } else { job.render_fps }
+    ((left * 1000) / rate).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Render cache (bounded, oldest entries evicted first)
+// ---------------------------------------------------------------------------
+
+pub const CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024
+
+pub struct CacheEntry {
+    pub key: str = ""
+    pub label: str = ""
+    pub size_bytes: u64 = 0
+    pub created_ms: i64 = 0
+}
+
+pub struct ExportCache {
+    pub entries: Vec<CacheEntry> = []
+    pub max_bytes: u64 = CACHE_MAX_BYTES
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+pub fn ExportCache.new() -> ExportCache { ExportCache {} }
+
+pub fn ExportCache.total_bytes(c: ExportCache) -> u64 {
+    let total: u64 = 0
+    for e in c.entries { total += e.size_bytes }
+    total
+}
+
+pub fn ExportCache.find(c: ExportCache, key: str) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ExportCache.contains(c: ExportCache, key: str) -> bool {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return true }
+    }
+    false
+}
+
+/// Looks up a cache entry and bumps the hit/miss counters.
+pub fn ExportCache.lookup(mut c: ExportCache, key: str) -> Option<CacheEntry> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key {
+            c.hits += 1
+            return .Some(c.entries[i].clone())
+        }
+    }
+    c.misses += 1
+    .None
+}
+
+/// Inserts or replaces an entry, then evicts the oldest entries until the cache fits `max_bytes`.
+pub fn ExportCache.put(mut c: ExportCache, entry: CacheEntry) {
+    let idx = c.find(entry.key)
+    if idx is .Some(i) {
+        c.entries[i] = entry.clone()
+    } else {
+        c.entries.push(entry.clone())
+    }
+    while c.total_bytes() > c.max_bytes && c.entries.len() > 0 {
+        let oldest = 0
+        for i in 1..c.entries.len() {
+            if c.entries[i].created_ms < c.entries[oldest].created_ms { oldest = i }
+        }
+        let _ = c.entries.try_remove(oldest)
+    }
+}
+
+pub fn ExportCache.remove(mut c: ExportCache, key: str) -> bool {
+    if c.find(key) is .Some(i) {
+        let _ = c.entries.try_remove(i)
+        return true
+    }
+    false
+}
+
+pub fn ExportCache.clear(mut c: ExportCache) {
+    c.entries.clear()
+}
