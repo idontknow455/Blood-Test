@@ -5,6 +5,12 @@ in pure [Blood](https://github.com/anomalyco/blood), with a Bone Native mobile U
 
 Every source file in this repository is Blood. There is no Java, Kotlin, JavaScript or bundled script code.
 
+## Download
+
+**Prebuilt APK:** [`dist/Tsuki-1.7.2.apk`](dist/Tsuki-1.7.2.apk) — 635 KB, `com.tsuki.mai`, version 1.7.2 (46),
+`arm64-v8a`, Android 9+ (minSdk 28). It is signed with the standard debug key, so install it with
+`adb install -r dist/Tsuki-1.7.2.apk` or copy it to the phone and open it.
+
 > **Scope note:** the upstream app's *Luminar* frame-interpolation feature and its *tools* category are
 > intentionally **not** ported. They were dropped from the model, JSON format, effects, UI and tests.
 
@@ -16,6 +22,9 @@ Blood-Test/
 ├── app.blood              # reactive shell: State, Msg, initial(), on(), draw() and the 5 tabs
 ├── app_tests.blood        # 10 end-to-end UI tests driven through bone.Test
 ├── Info.plist             # bundle metadata (Tsuki / com.tsuki.mai / 1.7.2 / 46)
+├── icon-192.png           # launcher icon (taken from the upstream Tsuki adaptive icon)
+├── dist/
+│   └── Tsuki-1.7.2.apk    # built, aligned and signed APK (arm64-v8a)
 └── core/                  # dependency-free domain package (runs in the VM test engine too)
     ├── model.blood        # Project, Layer, Track, Key, easing, keyframe edit operations
     ├── playback.blood     # Transport: play/pause, ticks, loop wrap, skip debounce, jog frame stepping
@@ -47,8 +56,27 @@ Results at the time of writing:
 | `core.*` domain tests | VM | 49 / 49 |
 | `app.*` UI tests | native (Bone Native `bone.Test`) | 10 / 10 |
 
-The Android APK is **not** built here: this machine has no Android SDK / build-tools installed. The code is
-pure Blood + Bone Native and is structured for `blood build` on a machine with the Android toolchain.
+### Building the Android APK
+
+`dist/Tsuki-1.7.2.apk` was produced from this source by Bone Native's Android flow (`blood build droid --release
+--opt=z --lto=full --emit cdylib --target android-arm64`) and Android SDK build-tools 35 + NDK r27c:
+
+1. `python tools/names.py <path to Blood-Test>` in the `bone-native` checkout copies the app to `build/app` and
+   regenerates `bone/parts.blood`, `workspace.blood` and the `droid`/`entry` package files.
+2. Because `app` depends on the sibling `core` package, move `build/app/core` to `build/core`, point `app`'s
+   `core` dependency at `../core`, and list `build/core` next to `build/app` in `bone-native/workspace.blood`.
+   (`app.State` has field defaults and `app.initial()` is just `State {}`, so the stock `droid` and `entry`
+   front doors compile unchanged.)
+3. Run `blood pkg lock` and the `blood build droid ... -o build/android/Tsuki/lib/arm64-v8a/libapp.so` step.
+4. Generate `classes.dex` with `blood run tools/classes.blood -- build/android/Tsuki/classes.dex` (no optional
+   `BoneAlarm`/`BoneNotify`/… classes are needed by this app).
+5. Copy `tools/AndroidManifest.xml`, fill in `com.tsuki.mai` / `Tsuki` and set versionCode 46 / versionName 1.7.2,
+   run `tools/features.py android`, compile the icon with `aapt2 compile`, link with `aapt2 link -I android.jar`,
+   append `classes.dex` and `lib/arm64-v8a/libapp.so` stored, `zipalign -P 16 4`, and sign with `apksigner`
+   (v3 scheme; the debug keystore is generated with `keytool`).
+
+The resulting package was verified with `apksigner verify`, `zipalign -c -P 16 4`, `aapt2 dump badging` and
+`dexdump`. It has not been run on a physical device or emulator in the authoring environment.
 
 ## What the app does
 
@@ -125,6 +153,6 @@ Dark and light palettes are applied at draw time (`v.env.dark`).
 
 ## Known limitations
 
-- The APK is not built in this repository (no Android SDK available in the authoring environment).
+- The APK is arm64-v8a only and signed with a debug key; it is not a Play Store release build.
 - Export is simulated (see above); no media files are read, decoded or encoded.
 - The UI is functional and tested at the Bone tree level, but has not been visually inspected on a device.

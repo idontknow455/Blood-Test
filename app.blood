@@ -1,4 +1,4 @@
-/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
+﻿/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
 ///
 /// Android entry points: State, Msg, on, draw, Sound.
 /// All editing, playback, effect, script, policy and export logic lives in the
@@ -64,24 +64,24 @@ fn look(dark: bool) -> Look {
 // ---------------------------------------------------------------------------
 
 pub struct State {
-    project: core.Project
-    history: core.History
-    transport: core.Transport
-    export: core.ExportJob
-    cache: core.ExportCache
-    budget: core.RunBudget
-    settings: core.Settings
-    tab: u32
-    now_ms: i64
-    wave_expanded: bool
-    loading_project: bool
-    policy: core.AccountPolicy
-    policy_text: str
-    policy_status: str
-    export_preset: str
-    script_log: Vec<str>
-    script_status: str
-    notice: str
+    project: core.Project = core.Project.demo()
+    history: core.History = core.History.new()
+    transport: core.Transport = core.Transport.new()
+    export: core.ExportJob = new_job(core.Project.demo(), "1080p30")
+    cache: core.ExportCache = core.ExportCache.new()
+    budget: core.RunBudget = core.RunBudget.new()
+    settings: core.Settings = core.Settings {}
+    tab: u32 = 0
+    now_ms: i64 = 0
+    wave_expanded: bool = false
+    loading_project: bool = false
+    policy: core.AccountPolicy = core.AccountPolicy { uid: "local-demo", account_status: "ACTIVE", telegram_linked: true, policy_ttl_sec: 900 }
+    policy_text: str = ""
+    policy_status: str = "No policy applied - showing verified demo account"
+    export_preset: str = "1080p30"
+    script_log: Vec<str> = []
+    script_status: str = "Pick a script to run on the selected layer"
+    notice: str = "Welcome to Tsuki"
 }
 
 /// Builds an export job keyed to the current project and preset. The simulated encoder runs at
@@ -93,27 +93,7 @@ fn new_job(p: core.Project, preset: str) -> core.ExportJob {
 }
 
 pub fn initial() -> State {
-    let p = core.Project.demo()
-    State {
-        project: p.clone()
-        history: core.History.new()
-        transport: core.Transport.new()
-        export: new_job(p, "1080p30")
-        cache: core.ExportCache.new()
-        budget: core.RunBudget.new()
-        settings: core.Settings {}
-        tab: 0
-        now_ms: 0
-        wave_expanded: false
-        loading_project: false
-        policy: core.AccountPolicy { uid: "local-demo", account_status: "ACTIVE", telegram_linked: true, policy_ttl_sec: 900 }
-        policy_text: ""
-        policy_status: "No policy applied - showing verified demo account"
-        export_preset: "1080p30"
-        script_log: []
-        script_status: "Pick a script to run on the selected layer"
-        notice: "Welcome to Tsuki"
-    }
+    State {}
 }
 
 @derive(Eq)
