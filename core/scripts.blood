@@ -286,7 +286,22 @@ fn apply_op(mut p: Project, op: ScriptOp, mut run: ScriptRun) {
     }
 }
 
-/// Runs a built-in script by id.
+/// JavaScript source of each built-in script. These run through the real
+/// pure-Blood script interpreter in `script_vm.blood` - the same engine that
+/// executes user scripts from the script editor.
+pub fn builtin_source(id: str) -> str {
+    if id == "push_in" {
+        "// Push In: slow scale push on the selected layer\nsetKey(3, 0.0, 1.0);\nsetKey(3, 1.0, 1.12);\nlog(\"Push In applied\");\n"
+    } else if id == "shake" {
+        "// Shake: handheld keyframes on position\nsetKey(1, 0.0, 0.0);\nsetKey(1, 0.1, 18.0);\nsetKey(1, 0.2, -14.0);\nsetKey(1, 0.3, 0.0);\nsetKey(2, 0.0, 0.0);\nsetKey(2, 0.15, -9.0);\nsetKey(2, 0.3, 0.0);\nlog(\"Shake applied\");\n"
+    } else if id == "fade_out" {
+        "// Fade Out: opacity 1 to 0 over one second\nsetKey(0, 0.0, 1.0);\nsetKey(0, 1.0, 0.0);\nlog(\"Fade Out applied\");\n"
+    } else {
+        "log(\"Unknown script\");\n"
+    }
+}
+
+/// Runs a built-in script by parsing and executing its JavaScript source.
 pub fn run_builtin(mut p: Project, mut budget: RunBudget, id: str) -> ScriptRun {
-    run_script(mut p, mut budget, builtin_ops(id))
+    run_source(mut p, mut budget, builtin_source(id))
 }

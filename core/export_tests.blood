@@ -12,6 +12,7 @@ test "export: sha256 matches the standard test vectors" {
 test "export: presets cover common targets" {
     let all = export_presets()
     assert all.len() == 5
+    assert all[0].label == "720p @ 30 fps"
     assert preset_by_id("1080p30").width == 1920
     assert preset_by_id("4k30").height == 2160
     assert preset_by_id("square").width == 1080
@@ -20,7 +21,7 @@ test "export: presets cover common targets" {
     assert all[2].fps == 60.0
 }
 
-test "export: cache key is stable and ignores playhead and selection" {
+test "export: content key is stable and ignores playhead and selection" {
     let p = Project.demo()
     let k1 = export_cache_key(p, "1080p30")
     assert k1.len() == 64
@@ -41,104 +42,38 @@ test "export: cache key is stable and ignores playhead and selection" {
     assert export_cache_key(q, "1080p30") != kq
 }
 
-test "export: job ticks through preparing, rendering, finalizing and done" {
+test "export: plan derives frames, duration and bitrate estimate from the preset" {
     let p = Project.demo()
-    let job = ExportJob.new(p, "1080p30")
-    assert job.state is .Idle
-    assert job.total_frames == 300
-    assert job.progress() == 0
-    job.begin(false)
-    assert job.state is .Preparing
-    assert job.is_running() == true
-    job.tick(100)
-    assert job.state is .Rendering
-    // 24 fps render speed -> 100 ms is 2 frames.
-    assert job.done_frames == 2
-    assert job.progress() == 0
-    job.tick(1000)
-    assert job.done_frames == 26
-    assert job.progress() == 8
-    assert job.eta_ms() == (274 * 1000 / 24)
-    let running = job.tick(60000)
-    assert running == true
-    assert job.done_frames == 300
-    assert job.state is .Finalizing
-    assert job.progress() == 100
-    assert job.eta_ms() == 0
-    let running2 = job.tick(1000)
-    assert running2 == false
-    job.finish_tick()
-    assert job.state is .Done
-    assert job.message == "Export complete"
-    // Ticking a finished job does nothing.
-    job.tick(1000)
-    assert job.done_frames == 300
-    assert job.state is .Done
-    assert ExportState.label(.Finalizing) == "Finalizing"
-    assert ExportState.label(.Cancelled) == "Cancelled"
-}
-
-test "export: cached exports finish instantly and cancel stops running jobs" {
-    let p = Project.demo()
-    let job = ExportJob.new(p, "720p30")
-    job.begin(true)
-    assert job.state is .Done
-    assert job.used_cache == true
-    assert job.done_frames == job.total_frames
-    assert job.message == "Served from cache"
-    let job2 = ExportJob.new(p, "720p30")
-    job2.begin(false)
-    job2.tick(500)
-    assert job2.state is .Rendering
-    job2.cancel()
-    assert job2.state is .Cancelled
-    assert job2.message == "Export cancelled"
-    let done = job2.done_frames
-    job2.tick(5000)
-    assert job2.done_frames == done
-    assert job2.is_running() == false
-    // Cancelling a finished job keeps it Done; failing a cancelled job keeps it Cancelled.
-    let job3 = ExportJob.new(p, "1080p60")
-    assert job3.total_frames == 600
-    job3.begin(false)
-    job3.fail("encoder error")
-    assert job3.state is .Failed
-    job3.begin(true)
-    job3.cancel()
-    assert job3.state is .Done
-}
-
-test "export: cache stores, replaces and evicts the oldest entry" {
-    let c = ExportCache.new()
-    c.max_bytes = 1000
-    assert c.lookup("a") is .None
-    assert c.misses == 1
-    c.put(CacheEntry { key: "a", label: "A", size_bytes: 400, created_ms: 10 })
-    c.put(CacheEntry { key: "b", label: "B", size_bytes: 400, created_ms: 20 })
-    assert c.contains("a") == true
-    assert c.total_bytes() == 800
-    c.put(CacheEntry { key: "c", label: "C", size_bytes: 300, created_ms: 30 })
-    // 1100 > 1000: the oldest entry (a) is evicted.
-    assert c.contains("a") == false
-    assert c.contains("b") == true
-    assert c.contains("c") == true
-    assert c.total_bytes() == 700
-    let hit = c.lookup("b") ?? CacheEntry {}
-    assert hit.label == "B"
-    assert c.hits == 1
-    // Replacing an existing key does not duplicate it; the larger entry evicts the now-oldest entry (c).
-    c.put(CacheEntry { key: "b", label: "B2", size_bytes: 900, created_ms: 40 })
-    assert c.entries.len() == 1
-    assert c.contains("c") == false
-    assert (c.lookup("b") ?? CacheEntry {}).label == "B2"
-    // Entry larger than the whole cache empties it.
-    c.put(CacheEntry { key: "huge", label: "H", size_bytes: 5000, created_ms: 50 })
-    assert c.entries.len() == 0
-    c.put(CacheEntry { key: "x", label: "X", size_bytes: 100, created_ms: 60 })
-    assert c.remove("x") == true
-    assert c.remove("x") == false
-    c.put(CacheEntry { key: "y", label: "Y", size_bytes: 100, created_ms: 60 })
-    c.clear()
-    assert c.entries.len() == 0
-    assert c.find("y") is .None
+    assert p.duration == 10.0
+    let plan = export_plan(p, "1080p30")
+    assert plan.preset_id == "1080p30"
+    assert plan.width == 1920 && plan.height == 1080
+    assert plan.total_frames == 300
+    assert plan.duration_ms == 10000
+    // 12000 kbps over 10 s = 15,000,000 bytes.
+    assert plan.estimated_bytes == 15000000
+    assert plan.content_key == export_cache_key(p, "1080p30")
+    let p60 = export_plan(p, "1080p60")
+    assert p60.total_frames == 600
+    assert p60.estimated_bytes == 22500000
+    assert p60.content_key != plan.content_key
+    let p4k = export_plan(p, "4k30")
+    assert p4k.width == 3840 && p4k.height == 2160
+    assert p4k.estimated_bytes == 56250000
+    // Unknown preset ids fall back to the default preset.
+    let fallback = export_plan(p, "missing")
+    assert fallback.preset_id == "1080p30"
+    assert fallback.total_frames == 300
+    // Shorter timelines clamp to at least one frame.
+    let tiny = Project.demo()
+    tiny.duration = 0.01
+    assert export_plan(tiny, "1080p30").total_frames == 1
+    // Playhead scrubbing does not alter the plan's key.
+    let q = Project.demo()
+    let before = export_plan(q, "1080p30").content_key
+    q.set_playhead(4.0)
+    assert export_plan(q, "1080p30").content_key == before
+    // Editing the project changes the content key.
+    q.add_layer("Extra", .Text)
+    assert export_plan(q, "1080p30").content_key != before
 }

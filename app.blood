@@ -1,4 +1,4 @@
-﻿/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
+/// Tsuki - keyframe video editor rewritten in pure Blood on Bone Native.
 ///
 /// Android entry points: State, Msg, on, draw, Sound.
 /// All editing, playback, effect, script and export logic lives in the
@@ -67,8 +67,7 @@ pub struct State {
     project: core.Project = core.Project.demo()
     history: core.History = core.History.new()
     transport: core.Transport = core.Transport.new()
-    export: core.ExportJob = new_job(core.Project.demo(), "1080p30")
-    cache: core.ExportCache = core.ExportCache.new()
+    plan: core.ExportPlan = core.export_plan(core.Project.demo(), "1080p30")
     budget: core.RunBudget = core.RunBudget.new()
     settings: core.Settings = core.Settings {}
     tab: u32 = 0
@@ -81,14 +80,6 @@ pub struct State {
     script_log: Vec<str> = []
     script_status: str = "Pick a script to run on the selected layer"
     notice: str = "Welcome to Tsuki"
-}
-
-/// Builds an export job keyed to the current project and preset. The simulated encoder runs at
-/// 600 fps so a 10 s timeline finishes in ten 50 ms ticks (real encoding is reported by the media layer).
-fn new_job(p: core.Project, preset: str) -> core.ExportJob {
-    let job = core.ExportJob.new(p, preset)
-    job.render_fps = 600
-    job
 }
 
 pub fn initial() -> State {
@@ -131,10 +122,6 @@ pub enum Msg {
     ResetFx
     // Export
     PickPreset(str)
-    StartExport
-    CancelExport
-    RemoveCache(str)
-    ClearCache
     // Scripts
     RunScript(str)
     ResetBudget
@@ -171,36 +158,15 @@ fn State.load_settings(mut s: State) {
     }
 }
 
-/// Recomputes the export job (cache key, frame count) after the project or preset changes.
+/// Recomputes the render plan (frames, estimate and content key) after the project or preset changes.
 fn State.touch(mut s: State) {
-    if !s.export.is_running() {
-        let preset = s.export_preset.clone()
-        s.export = new_job(s.project, preset)
-    }
-}
-
-fn estimate_bytes(job: core.ExportJob) -> u64 {
-    let pr = core.preset_by_id(job.preset_id)
-    let fps = if pr.fps < 1.0 { 1.0 } else { pr.fps }
-    let secs = job.total_frames.to_f32() / fps
-    let bytes = pr.bitrate_kbps.to_f32() * 125.0 * secs
-    if bytes < 1.0 { 1 } else { bytes.to_u64() }
+    let preset = s.export_preset.clone()
+    s.plan = core.export_plan(s.project, preset)
 }
 
 fn State.tick(mut s: State) {
     if s.transport.playing {
         s.transport.tick(mut s.project, 0.033)
-    }
-    if s.export.is_running() {
-        let _more = s.export.tick(50)
-        if s.export.state == .Finalizing {
-            s.export.finish_tick()
-            let key = s.export.cache_key.clone()
-            let label = s.export.preset_label.clone()
-            let size = estimate_bytes(s.export)
-            let now = s.now_ms
-            s.cache.put(core.CacheEntry { key, label, size_bytes: size, created_ms: now })
-        }
     }
 }
 
@@ -428,25 +394,6 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
             s.export_preset = move id
             s.touch()
         }
-        .StartExport => {
-            if !s.export.is_running() {
-                s.touch()
-                let key = s.export.cache_key.clone()
-                let hit = s.cache.contains(key)
-                let _ = s.cache.lookup(key)
-                s.export.begin(hit)
-                cmds.haptic(.Light)
-            }
-        }
-        .CancelExport => {
-            s.export.cancel()
-        }
-        .RemoveCache(key) => {
-            let _ = s.cache.remove(key)
-        }
-        .ClearCache => {
-            s.cache.clear()
-        }
 
         .RunScript(id) => {
             s.snap()
@@ -652,7 +599,6 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
     let lk = look(dark)
     v.status_bar(if dark { .Light } else { .Dark })
     if s.transport.playing { v.every("play_tick", 33.0, .Tick) }
-    if s.export.is_running() { v.every("export_tick", 50.0, .Tick) }
     if s.loading_project {
         v.call("load_proj", "storage", "get", "[\"tsuki_project\"]") { move r => .ProjectLoaded(r.body.clone()) }
     }
@@ -945,11 +891,6 @@ fn mb_text(bytes: u64) -> str {
     "${std.text.fmt_f32_fixed(bytes.to_f32() / 1048576.0, 1)} MB"
 }
 
-fn eta_text(job: core.ExportJob) -> str {
-    let ms = job.eta_ms()
-    if ms <= 0 { "Idle" } else { "ETA ${(ms + 999) / 1000}s" }
-}
-
 fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
     let base = scroll_style(mut v)
     v.scroll("export", base) { mut v =>
@@ -965,62 +906,26 @@ fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             v.text("preset_info", "${cur.width}x${cur.height} | ${cur.fps.round().to_i64()} fps | ${cur.bitrate_kbps} kbps", line_style(lk))
         })
 
-        let pct = s.export.progress()
-        let state_col = if s.export.state == .Done { lk.good } else if s.export.state == .Failed || s.export.state == .Cancelled { lk.bad } else if s.export.is_running() { lk.accent } else { lk.dim }
-        let fill_col = if s.export.state == .Done { lk.good } else if s.export.state == .Failed || s.export.state == .Cancelled { lk.bad } else { lk.accent }
-        v.col("job", card_style(lk), { mut v =>
+        let plan = s.plan
+        v.col("plan", card_style(lk), { mut v =>
             v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
-                v.text("title", "Render queue", title_style(lk))
-                v.text("state", core.ExportState.label(s.export.state), bone.Style { font_size: 11.0, weight: .Bold, color: state_col, background: state_col.fade(0.14), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
+                v.text("title", "Render plan", title_style(lk))
+                v.text("badge", plan.preset_label, bone.Style { font_size: 11.0, weight: .Bold, color: lk.accent, background: lk.accent.fade(0.14), padding_x: 8.0, padding_y: 4.0, radius: 8.0 })
             })
-            v.text("key_short", "Cache key ${core.short_key(s.export.cache_key)}", mono_style(lk, 12.0))
-            v.text("key_full", s.export.cache_key, mono_style(lk, 9.0))
-            v.row("bar", bone.Style { height: 10.0, radius: 5.0, background: lk.card2, overflow: .Hidden }, { mut v =>
-                if pct > 0 {
-                    v.space("bar_fill", bone.Style { flex: pct.to_f32(), height: 10.0, background: fill_col })
-                }
-                if pct < 100 {
-                    v.space("bar_rest", bone.Style { flex: (100 - pct).to_f32(), height: 10.0, background: lk.card2 })
-                }
-            })
-            v.row("meta", bone.Style { justify: .Between, align: .Center }, { mut v =>
-                v.text("progress", "${s.export.done_frames} / ${s.export.total_frames} frames | $pct%", bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true })
-                v.text("eta", eta_text(s.export), hint_style(lk))
-            })
-            v.text("message", s.export.message, line_style(lk))
-            v.row("actions", bone.Style { gap: 8.0, align: .Center }, { mut v =>
-                v.button("export_go", if s.export.state == .Done { "Export again" } else { "Export video" }, .StartExport, bone.Style {
-                    flex: 1.0, padding_x: 14.0, padding_y: 11.0, radius: 12.0, font_size: 14.0, weight: .Bold
-                    color: lk.on_accent, background: lk.accent, press_opacity: 0.7
-                })
-                v.button("export_cancel", "Cancel", .CancelExport, danger_btn(lk))
-            })
+            v.text("frames", "${plan.total_frames} frames | ${std.text.fmt_f32_fixed(plan.duration_ms.to_f32() / 1000.0, 2)} s | ${plan.fps.round().to_i64()} fps", bone.Style { font_size: 13.0, weight: .Semibold, color: lk.ink, tabular: true })
+            v.text("estimate", "Estimated output ~${mb_text(plan.estimated_bytes)} at ${plan.bitrate_kbps} kbps", line_style(lk))
+            v.text("key_short", "Content key ${core.short_key(plan.content_key)}", mono_style(lk, 12.0))
+            v.text("key_full", plan.content_key, mono_style(lk, 9.0))
+            v.text("note", "Video encoding is not part of this build: Bone Native has no MediaCodec bridge, so no MP4 is written. Every value above is computed live from the project.", hint_style(lk))
         })
 
-        v.col("cache", card_style(lk), { mut v =>
-            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
-                v.text("title", "Render cache", title_style(lk))
-                v.text("cache_size", "${s.cache.entries.len()} entries | ${mb_text(s.cache.total_bytes())}", hint_style(lk))
-            })
-            if s.cache.entries.len() == 0 {
-                v.text("cache_empty", "No cached renders yet. Finished exports appear here for instant replay.", hint_style(lk))
-            }
-            let ci = s.cache.entries.len()
-            while ci > 0 {
-                ci -= 1
-                let e = s.cache.entries[ci].clone()
-                v.row("cache_${ci}", bone.Style { gap: 8.0, align: .Center, padding_y: 3.0 }, { mut v =>
-                    v.col("info", bone.Style { flex: 1.0, gap: 2.0 }, { mut v =>
-                        v.text("label", e.label, bone.Style { font_size: 13.0, weight: .Semibold, color: lk.ink })
-                        v.text("key", "${core.short_key(e.key)} | ${mb_text(e.size_bytes)}", mono_style(lk, 11.0))
-                    })
-                    v.button("remove", "Remove", .RemoveCache(e.key.clone()), micro_btn(lk, false))
-                })
-            }
-            v.button("cache_clear", "Clear cache", .ClearCache, action_btn(lk, s.cache.entries.len() > 0))
+        v.col("pipeline", card_style(lk), { mut v =>
+            v.text("title", "Encoder inputs", title_style(lk))
+            v.text("row_frames", "Frame grid: ${plan.width}x${plan.height} at ${plan.fps.round().to_i64()} fps, ${plan.total_frames} frames", line_style(lk))
+            v.text("row_bitrate", "Video bitrate: ${plan.bitrate_kbps} kbps (~${mb_text(plan.estimated_bytes)})", line_style(lk))
+            v.text("row_key", "Content hash: SHA-256 over the project JSON and preset; scrubbing, selection and undo history do not change it.", hint_style(lk))
+            v.text("row_fps", "Timeline duration: ${std.text.fmt_f32_fixed(plan.duration_ms.to_f32() / 1000.0, 2)} s", line_style(lk))
         })
-
-        v.text("export_note", "Cache keys hash the project, preset and renderer version, so scrubbing or selecting layers never invalidates a render.", hint_style(lk))
     }
 }
 

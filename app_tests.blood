@@ -1,4 +1,4 @@
-﻿namespace app
+namespace app
 
 // UI test suite for Tsuki on Bone Native. Every test drives the real update loop
 // through bone.Test, so taps, sliders, switches, fields, timers and storage replies
@@ -50,7 +50,7 @@ test "editor: opens with the demo project and all five tabs" {
     assert t.has("nav/app/ui/fx/wave/head/sharp_label")
     assert !t.has("nav/app/ui/edit/hero/head/name")
     t.tap("nav/app/ui/tabs/t2")
-    assert t.has("nav/app/ui/export/job/head/state")
+    assert t.has("nav/app/ui/export/plan/head/title")
     t.tap("nav/app/ui/tabs/t3")
     assert t.has("nav/app/ui/scripts/engine/status")
     t.tap("nav/app/ui/tabs/t4")
@@ -341,90 +341,55 @@ test "fx: wave sharpness sliders, sample count and motion blur math update live"
     assert t.text("nav/app/ui/fx/mblur/samples_head/samples_label") == "8 sub-frames"
 }
 
-test "export: renders, caches, serves hits, cancels and clears" {
+test "export: real render plan recomputes on preset and project edits" {
     let t = bone.Test.open<State, Msg>(initial(), draw, on)
 
     // Settings auto-load fires on the first draw; answer it so it stays settled.
     t.reply("storage", 200, "")
     t.tap("nav/app/ui/tabs/t2")
     assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 30 fps | 12000 kbps"
-    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
-    let key0 = t.text("nav/app/ui/export/job/key_full")
+    assert t.text("nav/app/ui/export/plan/head/title") == "Render plan"
+    assert t.text("nav/app/ui/export/plan/head/badge") == "1080p @ 30 fps"
+    let key0 = t.text("nav/app/ui/export/plan/key_full")
     assert key0.len() == 64
-    assert t.text("nav/app/ui/export/job/key_short") == "Cache key ${key0[0..12]}"
-    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 300 frames | 0%"
-    assert t.text("nav/app/ui/export/job/message") == "Ready to export"
-    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
-    assert t.has("nav/app/ui/export/cache/cache_empty")
-    // Start a render: Preparing, then Rendering as the timer ticks.
-    t.tap("nav/app/ui/export/job/actions/export_go")
-    assert t.text("nav/app/ui/export/job/head/state") == "Preparing"
-    assert t.text("nav/app/ui/export/job/message") == "Preparing render"
-    assert t.app.state.cache.misses == 1
-    t.wait(100.0)
-    assert t.text("nav/app/ui/export/job/head/state") == "Rendering"
-    assert t.text("nav/app/ui/export/job/meta/progress") == "60 / 300 frames | 20%"
-    assert t.text("nav/app/ui/export/job/meta/eta") == "ETA 1s"
-    assert t.text("nav/app/ui/export/job/message") == "Rendering frame 60 / 300"
-    t.wait(500.0)
-    assert t.text("nav/app/ui/export/job/head/state") == "Done"
-    assert t.text("nav/app/ui/export/job/meta/progress") == "300 / 300 frames | 100%"
-    assert t.text("nav/app/ui/export/job/message") == "Export complete"
-    assert t.text("nav/app/ui/export/cache/head/cache_size").starts_with("1 entries")
-    assert !t.has("nav/app/ui/export/cache/cache_empty")
-    assert t.text("nav/app/ui/export/cache/cache_0/info/label") == core.preset_by_id("1080p30").label
-    assert t.text("nav/app/ui/export/cache/cache_0/info/key").starts_with("${key0[0..12]} | ")
-    assert t.app.state.cache.entries[0].size_bytes > 0
-    // A second export of the unchanged project is served from cache instantly.
-    t.tap("nav/app/ui/export/job/actions/export_go")
-    assert t.text("nav/app/ui/export/job/head/state") == "Done"
-    assert t.text("nav/app/ui/export/job/message") == "Served from cache"
-    assert t.app.state.cache.hits == 1
-    assert t.app.state.export.used_cache == true
-    assert t.app.state.cache.entries.len() == 1
-    // Removing the cache entry forces a real render again.
-    t.tap("nav/app/ui/export/cache/cache_0/remove")
-    assert t.has("nav/app/ui/export/cache/cache_empty")
-    t.tap("nav/app/ui/export/job/actions/export_go")
-    assert t.text("nav/app/ui/export/job/head/state") == "Preparing"
-    assert t.app.state.cache.misses == 2
-    t.wait(600.0)
-    assert t.text("nav/app/ui/export/job/head/state") == "Done"
-    assert t.app.state.cache.entries.len() == 1
-    // Picking another preset recomputes the key and frame count.
+    assert t.text("nav/app/ui/export/plan/key_short") == "Content key ${key0[0..12]}"
+    assert t.text("nav/app/ui/export/plan/frames") == "300 frames | 10.00 s | 30 fps"
+    assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~14.3 MB at 12000 kbps"
+    assert t.text("nav/app/ui/export/plan/note").starts_with("Video encoding is not part of this build")
+    assert t.text("nav/app/ui/export/pipeline/row_frames") == "Frame grid: 1920x1080 at 30 fps, 300 frames"
+    assert t.text("nav/app/ui/export/pipeline/row_bitrate") == "Video bitrate: 12000 kbps (~14.3 MB)"
+    assert t.text("nav/app/ui/export/pipeline/row_fps") == "Timeline duration: 10.00 s"
+    // Picking another preset recomputes the plan and its content key.
+    t.tap("nav/app/ui/export/presets/preset_row/preset_1080p60")
+    assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 60 fps | 18000 kbps"
+    assert t.text("nav/app/ui/export/plan/frames") == "600 frames | 10.00 s | 60 fps"
+    assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~21.5 MB at 18000 kbps"
+    let key60 = t.text("nav/app/ui/export/plan/key_full")
+    assert key60.len() == 64
+    assert key60 != key0
     t.tap("nav/app/ui/export/presets/preset_row/preset_4k30")
     assert t.text("nav/app/ui/export/presets/preset_info") == "3840x2160 | 30 fps | 45000 kbps"
-    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
-    let key4k = t.text("nav/app/ui/export/job/key_full")
+    assert t.text("nav/app/ui/export/plan/frames") == "300 frames | 10.00 s | 30 fps"
+    assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~53.6 MB at 45000 kbps"
+    let key4k = t.text("nav/app/ui/export/plan/key_full")
+    assert key4k != key60
     assert key4k != key0
-    assert key4k.len() == 64
-    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 300 frames | 0%"
-    // Cancel stops a running render and freezes its progress.
-    t.tap("nav/app/ui/export/job/actions/export_go")
-    t.tap("nav/app/ui/export/job/actions/export_cancel")
-    assert t.text("nav/app/ui/export/job/head/state") == "Cancelled"
-    assert t.text("nav/app/ui/export/job/message") == "Export cancelled"
-    let frozen = t.app.state.export.done_frames
-    t.wait(500.0)
-    assert t.text("nav/app/ui/export/job/head/state") == "Cancelled"
-    assert t.app.state.export.done_frames == frozen
-    // Clearing the cache empties the list.
-    t.tap("nav/app/ui/export/cache/cache_clear")
-    assert t.has("nav/app/ui/export/cache/cache_empty")
-    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
-    // Editing the project produces a different key and resets the job.
+    // Scrubbing the playhead or selecting a layer leaves the content key unchanged.
+    t.tap("nav/app/ui/tabs/t0")
+    t.slide("nav/app/ui/edit/hero/scrub", 0.25)
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.text("nav/app/ui/export/plan/key_full") == key4k
+    // Editing the project changes the key and keeps the plan in sync.
     t.tap("nav/app/ui/tabs/t0")
     t.tap("nav/app/ui/edit/add_row/add_text")
     t.tap("nav/app/ui/tabs/t2")
-    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
-    let key_edit = t.text("nav/app/ui/export/job/key_full")
+    let key_edit = t.text("nav/app/ui/export/plan/key_full")
     assert key_edit != key4k
-    assert key_edit != key0
-    assert t.text("nav/app/ui/export/cache/head/cache_size") == "0 entries | 0.0 MB"
-    // 60 fps preset doubles the frame count for the same 10 s timeline.
-    t.tap("nav/app/ui/export/presets/preset_row/preset_1080p60")
-    assert t.text("nav/app/ui/export/job/meta/progress") == "0 / 600 frames | 0%"
-    assert t.text("nav/app/ui/export/presets/preset_info") == "1920x1080 | 60 fps | 18000 kbps"
+    assert t.text("nav/app/ui/export/plan/frames") == "300 frames | 10.00 s | 30 fps"
+    // A square preset changes the frame grid and the estimate.
+    t.tap("nav/app/ui/export/presets/preset_row/preset_square")
+    assert t.text("nav/app/ui/export/pipeline/row_frames") == "Frame grid: 1080x1080 at 30 fps, 300 frames"
+    assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~9.5 MB at 8000 kbps"
 }
 
 test "scripts: built-ins write keys, log, respect budget cancel and undo" {
@@ -586,7 +551,7 @@ test "app: renders and navigates under the Android environment" {
     t.slide("nav/app/ui/fx/wave/sharp", 0.8)
     assert t.text("nav/app/ui/fx/wave/head/sharp_label") == "Sharpness  +60%"
     t.tap("nav/app/ui/tabs/t2")
-    assert t.text("nav/app/ui/export/job/head/state") == "Idle"
+    assert t.text("nav/app/ui/export/plan/head/title") == "Render plan"
     t.tap("nav/app/ui/tabs/t3")
     assert t.text("nav/app/ui/scripts/engine/budget_row/budget") == "150000000 left"
     t.tap("nav/app/ui/tabs/t4")

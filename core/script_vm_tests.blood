@@ -1,0 +1,88 @@
+namespace core
+
+test "script vm: arithmetic, loops, strings and timeline API" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    let src = "let n = 0;\nlet i = 0;\nwhile (i < 4) {\n  n += i;\n  i += 1;\n}\n// n is 0 + 1 + 2 + 3 = 6\nsetKey(3, 0.5, 1.0 + n * 0.05);\nlog(\"n=\" + n);\n"
+    let run = run_source(mut p, mut b, src)
+    assert run.ok() == true
+    assert run.applied == 2
+    assert run.log.len() == 2
+    assert run.log[1] == "n=6"
+    let l = p.layers[p.index()]
+    assert l.scale.len() > 0
+    assert l.scale.value_at(0.5) > 1.299 && l.scale.value_at(0.5) < 1.301
+    // 2 API calls drain exactly two operation costs from the budget.
+    assert b.remaining == SCRIPT_MAX_INSTRUCTIONS - 2 * OP_COST
+    assert run.remaining == b.remaining
+}
+
+test "script vm: if/else, break, continue and boolean operators" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    let src = "let hits = 0;\nlet i = 0;\nwhile (i < 10) {\n  i += 1;\n  if (i % 2 == 0) { continue; }\n  if (i > 7) { break; }\n  hits += 1;\n}\nif (hits == 4 && !(i != 9)) { log(\"ok\"); } else { log(\"bad\"); }\n"
+    let run = run_source(mut p, mut b, src)
+    assert run.ok() == true
+    assert run.log.len() == 1
+    assert run.log[0] == "ok"
+}
+
+test "script vm: syntax errors and unknown functions abort cleanly" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    let bad = run_source(mut p, mut b, "let x = ;")
+    assert bad.ok() == false
+    assert bad.aborted.starts_with("Script syntax error")
+    assert bad.applied == 0
+    let b2 = RunBudget.new()
+    let before = p.layers[p.index()].scale.len()
+    let unknown = run_source(mut p, mut b2, "setKey(3, 0.0, 1.0);\nnotAFunction(1);\n")
+    assert unknown.ok() == false
+    assert unknown.aborted.starts_with("Unknown function")
+    assert unknown.applied == 1
+    assert p.layers[p.index()].scale.len() == before + 1
+}
+
+test "script vm: infinite loop respects the budget and cancellation" {
+    let p = Project.demo()
+    p.selected = p.layers[1].id
+    let b = RunBudget.new()
+    b.remaining = 50000
+    let run = run_source(mut p, mut b, "let x = 0; while (true) { x = x + 1; }\nlog(\"never\");\n")
+    assert run.ok() == false
+    assert run.aborted == SCRIPT_LIMIT_MSG
+    assert run.applied == 0
+    assert b.aborts == 1
+    // A fresh budget with cancellation set aborts before touching the timeline.
+    let p2 = Project.demo()
+    p2.selected = p2.layers[1].id
+    let b2 = RunBudget.new()
+    b2.cancelled = true
+    let before = p2.layers[p2.index()].scale.len()
+    let run2 = run_source(mut p2, mut b2, "setKey(3, 0.0, 2.0);\n")
+    assert run2.ok() == false
+    assert run2.aborted == SCRIPT_CANCELLED_MSG
+    assert run2.applied == 0
+    assert p2.layers[p2.index()].scale.len() == before
+    assert b2.aborts == 1
+}
+
+test "script vm: built-in sources parse and run" {
+    for s in builtin_scripts() {
+        let p = Project.demo()
+        p.selected = p.layers[1].id
+        let b = RunBudget.new()
+        let run = run_builtin(mut p, mut b, s.id)
+        assert run.ok() == true
+        assert run.applied > 0
+        assert run.total == run.applied
+    }
+    let p = Project.demo()
+    let b = RunBudget.new()
+    let missing = run_builtin(mut p, mut b, "missing")
+    assert missing.ok() == true
+    assert missing.log[0] == "Unknown script"
+}

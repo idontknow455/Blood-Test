@@ -1,0 +1,801 @@
+/// Real scripting engine in pure Blood: lexer, recursive-descent parser and
+/// tree-walking interpreter for a JavaScript-like subset used by timeline scripts.
+/// Supports let/var/const, `=`, `+=`, `-=`, if/else, while, break, continue,
+/// return, arithmetic, comparisons, logic, strings and the timeline API calls
+/// setKey, toggleKey, moveLayer, scaleLayer, fadeOut, wait and log.
+namespace core
+
+pub const V_UNDEF: u32 = 0
+pub const V_NUM: u32 = 1
+pub const V_STR: u32 = 2
+pub const V_BOOL: u32 = 3
+
+pub struct Val {
+    pub kind: u32 = V_UNDEF
+    pub num: f64 = 0.0
+    pub text: str = ""
+}
+
+fn val_num(x: f64) -> Val { Val { kind: V_NUM, num: x } }
+fn val_str(s: str) -> Val { Val { kind: V_STR, text: s.clone() } }
+fn val_bool(b: bool) -> Val { Val { kind: V_BOOL, num: if b { 1.0 } else { 0.0 } } }
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+priv const T_NUM: u32 = 0
+priv const T_STR: u32 = 1
+priv const T_IDENT: u32 = 2
+priv const T_OP: u32 = 3
+priv const T_EOF: u32 = 4
+
+priv struct Tok {
+    kind: u32 = 0
+    text: str = ""
+    num: f64 = 0.0
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_ident_part(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn lex(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c = src.byte(i)
+        if is_space(c) {
+            i += 1
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+        } else if is_digit(c) || (c == '.' && i + 1 < n && is_digit(src.byte(i + 1))) {
+            let start = i
+            while i < n && (is_digit(src.byte(i)) || src.byte(i) == '.') { i += 1 }
+            let text = src[start..i].clone()
+            let num = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+            out.push(Tok { kind: T_NUM, text, num })
+        } else if is_ident_start(c) {
+            let start = i
+            while i < n && is_ident_part(src.byte(i)) { i += 1 }
+            out.push(Tok { kind: T_IDENT, text: src[start..i].clone() })
+        } else if c == '"' || c == '\'' {
+            let quote = c
+            i += 1
+            let start = i
+            let text = ""
+            while i < n && src.byte(i) != quote {
+                let b = src.byte(i)
+                if b == '\\' && i + 1 < n {
+                    text.push(src[start..i])
+                    let esc = src.byte(i + 1)
+                    if esc == 'n' { text.push("\n") }
+                    else if esc == 't' { text.push("\t") }
+                    else if esc == 'r' { text.push("\r") }
+                    else if esc == '\\' { text.push("\\") }
+                    else if esc == '"' { text.push("\"") }
+                    else if esc == '\'' { text.push("'") }
+                    else { text.push(src[i + 1..i + 2]) }
+                    i += 2
+                    start = i
+                } else {
+                    i += 1
+                }
+            }
+            if start < i { text.push(src[start..i]) }
+            if i < n { i += 1 }
+            out.push(Tok { kind: T_STR, text })
+        } else {
+            let two = i + 1 < n
+            let c2 = if two { src.byte(i + 1) } else { 0u8 }
+            let paired = (c == '=' && c2 == '=') || (c == '!' && c2 == '=') || (c == '<' && c2 == '=')
+                || (c == '>' && c2 == '=') || (c == '&' && c2 == '&') || (c == '|' && c2 == '|')
+                || (c == '+' && c2 == '=') || (c == '-' && c2 == '=')
+            let width: u64 = if paired { 2 } else { 1 }
+            out.push(Tok { kind: T_OP, text: src[i..i + width].clone() })
+            i += width
+        }
+    }
+    out.push(Tok { kind: T_EOF })
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Arena AST
+// ---------------------------------------------------------------------------
+
+priv const E_NUM: u32 = 0
+priv const E_STR: u32 = 1
+priv const E_VAR: u32 = 2
+priv const E_CALL: u32 = 3
+priv const E_UNARY: u32 = 4
+priv const E_BIN: u32 = 5
+priv const E_BOOL: u32 = 6
+priv const E_UNDEF: u32 = 7
+
+priv const U_NEG: u32 = 1
+priv const U_NOT: u32 = 2
+priv const U_PLUS: u32 = 3
+
+priv const B_ADD: u32 = 1
+priv const B_SUB: u32 = 2
+priv const B_MUL: u32 = 3
+priv const B_DIV: u32 = 4
+priv const B_MOD: u32 = 5
+priv const B_EQ: u32 = 6
+priv const B_NE: u32 = 7
+priv const B_LT: u32 = 8
+priv const B_LE: u32 = 9
+priv const B_GT: u32 = 10
+priv const B_GE: u32 = 11
+priv const B_AND: u32 = 12
+priv const B_OR: u32 = 13
+
+priv struct ExprNode {
+    kind: u32 = 0
+    op: u32 = 0
+    a: u64 = 0
+    b: u64 = 0
+    num: f64 = 0.0
+    text: str = ""
+    kids: Vec<u64> = []
+}
+
+priv const ST_LET: u32 = 1
+priv const ST_ASSIGN: u32 = 2
+priv const ST_EXPR: u32 = 3
+priv const ST_IF: u32 = 4
+priv const ST_WHILE: u32 = 5
+priv const ST_BREAK: u32 = 6
+priv const ST_CONTINUE: u32 = 7
+priv const ST_RETURN: u32 = 8
+priv const ST_BLOCK: u32 = 9
+
+priv struct StmtNode {
+    kind: u32 = 0
+    expr: u64 = 0
+    name: str = ""
+    body: Vec<u64> = []
+    other: Vec<u64> = []
+    has_else: bool = false
+}
+
+priv struct Program {
+    exprs: Vec<ExprNode> = []
+    stmts: Vec<StmtNode> = []
+    body: Vec<u64> = []
+}
+
+priv struct Parser {
+    toks: Vec<Tok> = []
+    at: u64 = 0
+    err: str = ""
+    prog: Program = Program {}
+}
+
+priv fn cur_kind(ps: view Parser) -> u32 {
+    if ps.at < ps.toks.len() { ps.toks[ps.at].kind } else { T_EOF }
+}
+
+priv fn cur_text(ps: view Parser) -> str {
+    if ps.at < ps.toks.len() { ps.toks[ps.at].text.clone() } else { "" }
+}
+
+priv fn cur_num(ps: view Parser) -> f64 {
+    if ps.at < ps.toks.len() { ps.toks[ps.at].num } else { 0.0 }
+}
+
+priv fn advance(mut ps: Parser) {
+    if ps.at < ps.toks.len() { ps.at += 1 }
+}
+
+priv fn eat_op(mut ps: Parser, text: str) -> bool {
+    if ps.err.len() > 0 { return false }
+    if cur_kind(ps) == T_OP && cur_text(ps) == text {
+        advance(mut ps)
+        return true
+    }
+    false
+}
+
+priv fn expect_op(mut ps: Parser, text: str) {
+    if ps.err.len() > 0 { return }
+    if !eat_op(mut ps, text) {
+        if ps.err.len() == 0 { ps.err = "expected ${text}" }
+    }
+}
+
+priv fn push_expr(mut ps: Parser, move node: ExprNode) -> u64 {
+    ps.prog.exprs.push(node)
+    ps.prog.exprs.len() - 1
+}
+
+priv fn push_stmt(mut ps: Parser, move node: StmtNode) -> u64 {
+    ps.prog.stmts.push(node)
+    ps.prog.stmts.len() - 1
+}
+
+priv fn bin_prec(text: str) -> u32 {
+    if text == "||" { 1 }
+    else if text == "&&" { 2 }
+    else if text == "==" || text == "!=" { 3 }
+    else if text == "<" || text == "<=" || text == ">" || text == ">=" { 4 }
+    else if text == "+" || text == "-" { 5 }
+    else if text == "*" || text == "/" || text == "%" { 6 }
+    else { 0 }
+}
+
+priv fn bin_code(text: str) -> u32 {
+    if text == "+" { B_ADD }
+    else if text == "-" { B_SUB }
+    else if text == "*" { B_MUL }
+    else if text == "/" { B_DIV }
+    else if text == "%" { B_MOD }
+    else if text == "==" { B_EQ }
+    else if text == "!=" { B_NE }
+    else if text == "<" { B_LT }
+    else if text == "<=" { B_LE }
+    else if text == ">" { B_GT }
+    else if text == ">=" { B_GE }
+    else if text == "&&" { B_AND }
+    else if text == "||" { B_OR }
+    else { 0 }
+}
+
+priv fn parse_primary(mut ps: Parser) -> u64 {
+    if ps.err.len() > 0 { return 0 }
+    let kind = cur_kind(ps)
+    if kind == T_NUM {
+        let n = cur_num(ps)
+        advance(mut ps)
+        return push_expr(mut ps, ExprNode { kind: E_NUM, num: n })
+    }
+    if kind == T_STR {
+        let text = cur_text(ps)
+        advance(mut ps)
+        return push_expr(mut ps, ExprNode { kind: E_STR, text })
+    }
+    if kind == T_IDENT {
+        let name = cur_text(ps)
+        if name == "true" || name == "false" {
+            advance(mut ps)
+            return push_expr(mut ps, ExprNode { kind: E_BOOL, num: if name == "true" { 1.0 } else { 0.0 } })
+        }
+        if name == "undefined" || name == "null" {
+            advance(mut ps)
+            return push_expr(mut ps, ExprNode { kind: E_UNDEF })
+        }
+        advance(mut ps)
+        if eat_op(mut ps, "(") {
+            let args: Vec<u64> = []
+            if !eat_op(mut ps, ")") {
+                while ps.err.len() == 0 {
+                    args.push(parse_expr(mut ps, 0))
+                    if eat_op(mut ps, ",") { continue }
+                    expect_op(mut ps, ")")
+                    break
+                }
+            }
+            return push_expr(mut ps, ExprNode { kind: E_CALL, text: name, kids: args })
+        }
+        return push_expr(mut ps, ExprNode { kind: E_VAR, text: name })
+    }
+    if eat_op(mut ps, "(") {
+        let inner = parse_expr(mut ps, 0)
+        expect_op(mut ps, ")")
+        return inner
+    }
+    if ps.err.len() == 0 { ps.err = "unexpected token" }
+    0
+}
+
+priv fn parse_unary(mut ps: Parser) -> u64 {
+    if ps.err.len() > 0 { return 0 }
+    if eat_op(mut ps, "!") {
+        let a = parse_unary(mut ps)
+        return push_expr(mut ps, ExprNode { kind: E_UNARY, op: U_NOT, a })
+    }
+    if eat_op(mut ps, "-") {
+        let a = parse_unary(mut ps)
+        return push_expr(mut ps, ExprNode { kind: E_UNARY, op: U_NEG, a })
+    }
+    if eat_op(mut ps, "+") {
+        let a = parse_unary(mut ps)
+        return push_expr(mut ps, ExprNode { kind: E_UNARY, op: U_PLUS, a })
+    }
+    parse_primary(mut ps)
+}
+
+priv fn parse_expr(mut ps: Parser, min_prec: u32) -> u64 {
+    let lhs = parse_unary(mut ps)
+    while ps.err.len() == 0 && cur_kind(ps) == T_OP {
+        let op = cur_text(ps)
+        let prec = bin_prec(op)
+        if prec == 0 || prec < min_prec { break }
+        advance(mut ps)
+        let rhs = parse_expr(mut ps, prec + 1)
+        lhs = push_expr(mut ps, ExprNode { kind: E_BIN, op: bin_code(op), a: lhs, b: rhs })
+    }
+    lhs
+}
+
+priv fn parse_body(mut ps: Parser) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if eat_op(mut ps, "{") {
+        while ps.err.len() == 0 && cur_kind(ps) != T_EOF && !(cur_kind(ps) == T_OP && cur_text(ps) == "}") {
+            let s = parse_stmt(mut ps)
+            if ps.err.len() == 0 { out.push(s) }
+        }
+        expect_op(mut ps, "}")
+        return out
+    }
+    let s = parse_stmt(mut ps)
+    if ps.err.len() == 0 { out.push(s) }
+    out
+}
+
+priv fn parse_block(mut ps: Parser) -> Vec<u64> {
+    expect_op(mut ps, "{")
+    let out: Vec<u64> = []
+    while ps.err.len() == 0 && cur_kind(ps) != T_EOF && !(cur_kind(ps) == T_OP && cur_text(ps) == "}") {
+        let s = parse_stmt(mut ps)
+        if ps.err.len() == 0 { out.push(s) }
+    }
+    expect_op(mut ps, "}")
+    out
+}
+
+priv fn parse_assign_like(mut ps: Parser) -> u64 {
+    let name = cur_text(ps)
+    let start = ps.at
+    advance(mut ps)
+    if cur_kind(ps) == T_OP && (cur_text(ps) == "=" || cur_text(ps) == "+=" || cur_text(ps) == "-=") {
+        let op = cur_text(ps)
+        advance(mut ps)
+        let rhs = parse_expr(mut ps, 0)
+        expect_op(mut ps, ";")
+        let value = if op == "=" { rhs } else {
+            let v = push_expr(mut ps, ExprNode { kind: E_VAR, text: name.clone() })
+            push_expr(mut ps, ExprNode { kind: E_BIN, op: if op == "+=" { B_ADD } else { B_SUB }, a: v, b: rhs })
+        }
+        return push_stmt(mut ps, StmtNode { kind: ST_ASSIGN, expr: value, name })
+    }
+    // Not an assignment: roll back and parse a plain expression statement.
+    ps.at = start
+    let e = parse_expr(mut ps, 0)
+    expect_op(mut ps, ";")
+    push_stmt(mut ps, StmtNode { kind: ST_EXPR, expr: e })
+}
+
+priv fn parse_stmt(mut ps: Parser) -> u64 {
+    if ps.err.len() > 0 { return 0 }
+    if eat_op(mut ps, ";") { return push_stmt(mut ps, StmtNode { kind: ST_BLOCK }) }
+    if eat_op(mut ps, "{") {
+        let body: Vec<u64> = []
+        while ps.err.len() == 0 && cur_kind(ps) != T_EOF && !(cur_kind(ps) == T_OP && cur_text(ps) == "}") {
+            let s = parse_stmt(mut ps)
+            if ps.err.len() == 0 { body.push(s) }
+        }
+        expect_op(mut ps, "}")
+        return push_stmt(mut ps, StmtNode { kind: ST_BLOCK, body })
+    }
+    if cur_kind(ps) == T_IDENT {
+        let word = cur_text(ps)
+        if word == "let" || word == "var" || word == "const" {
+            advance(mut ps)
+            if cur_kind(ps) != T_IDENT { ps.err = "expected name"; return 0 }
+            let name = cur_text(ps)
+            advance(mut ps)
+            expect_op(mut ps, "=")
+            let e = parse_expr(mut ps, 0)
+            expect_op(mut ps, ";")
+            return push_stmt(mut ps, StmtNode { kind: ST_LET, expr: e, name })
+        }
+        if word == "if" {
+            advance(mut ps)
+            expect_op(mut ps, "(")
+            let cond = parse_expr(mut ps, 0)
+            expect_op(mut ps, ")")
+            let body = parse_body(mut ps)
+            let other: Vec<u64> = []
+            let has_else = false
+            if cur_kind(ps) == T_IDENT && cur_text(ps) == "else" {
+                advance(mut ps)
+                has_else = true
+                let tail = parse_body(mut ps)
+                for id in tail { other.push(id) }
+            }
+            return push_stmt(mut ps, StmtNode { kind: ST_IF, expr: cond, body, other, has_else })
+        }
+        if word == "while" {
+            advance(mut ps)
+            expect_op(mut ps, "(")
+            let cond = parse_expr(mut ps, 0)
+            expect_op(mut ps, ")")
+            let body = parse_body(mut ps)
+            return push_stmt(mut ps, StmtNode { kind: ST_WHILE, expr: cond, body })
+        }
+        if word == "break" {
+            advance(mut ps)
+            expect_op(mut ps, ";")
+            return push_stmt(mut ps, StmtNode { kind: ST_BREAK })
+        }
+        if word == "continue" {
+            advance(mut ps)
+            expect_op(mut ps, ";")
+            return push_stmt(mut ps, StmtNode { kind: ST_CONTINUE })
+        }
+        if word == "return" {
+            advance(mut ps)
+            let e = if cur_kind(ps) == T_OP && cur_text(ps) == ";" { 0 } else { parse_expr(mut ps, 0) }
+            expect_op(mut ps, ";")
+            return push_stmt(mut ps, StmtNode { kind: ST_RETURN, expr: e })
+        }
+        return parse_assign_like(mut ps)
+    }
+    let e = parse_expr(mut ps, 0)
+    expect_op(mut ps, ";")
+    push_stmt(mut ps, StmtNode { kind: ST_EXPR, expr: e })
+}
+
+priv fn parse_program(mut ps: Parser) {
+    while ps.err.len() == 0 && cur_kind(ps) != T_EOF {
+        let s = parse_stmt(mut ps)
+        if ps.err.len() == 0 { ps.prog.body.push(s) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interpreter
+// ---------------------------------------------------------------------------
+
+priv const SIG_NONE: u32 = 0
+priv const SIG_BREAK: u32 = 1
+priv const SIG_CONTINUE: u32 = 2
+priv const SIG_RETURN: u32 = 3
+
+priv struct Svm {
+    prog: Program = Program {}
+    budget: RunBudget = RunBudget {}
+    run: ScriptRun = ScriptRun {}
+    vars: Vec<(str, Val)> = []
+    halted: bool = false
+    signal: u32 = SIG_NONE
+    ret: Val = Val {}
+    steps: u64 = 0
+}
+
+pub fn f64_text(x: f64) -> str {
+    if x != x { "NaN" }
+    else if x == 0.0 { "0" }
+    else if x == std.f64.floor(x) && x > -1000000000000.0 && x < 1000000000000.0 { "${x.to_i64()}" }
+    else { std.text.fmt_f64_fixed(x, 4) }
+}
+
+priv fn f64_nan() -> f64 { 0.0 / 0.0 }
+
+priv fn truthy(v: Val) -> bool {
+    if v.kind == V_STR { v.text.len() > 0 }
+    else if v.kind == V_UNDEF { false }
+    else if v.kind == V_NUM { v.num != 0.0 && v.num == v.num }
+    else { v.num != 0.0 }
+}
+
+priv fn num_of(v: Val) -> f64 {
+    if v.kind == V_NUM { return v.num }
+    if v.kind == V_BOOL { return v.num }
+    if v.kind == V_STR {
+        let t = v.text.trim()
+        if t.len() == 0 { return 0.0 }
+        return std.num.parse_f64(t) catch { std.Malformed { .. } => f64_nan() }
+    }
+    f64_nan()
+}
+
+priv fn to_text(v: Val) -> str {
+    if v.kind == V_STR { return v.text.clone() }
+    if v.kind == V_NUM || v.kind == V_BOOL { return f64_text(v.num) }
+    "undefined"
+}
+
+priv fn Svm.set_var(mut vm: Svm, name: str, move v: Val) {
+    for i in 0..vm.vars.len() {
+        if vm.vars[i].0 == name {
+            vm.vars[i].1 = v
+            return
+        }
+    }
+    vm.vars.push((name.clone(), v))
+}
+
+priv fn Svm.get_var(vm: view Svm, name: str) -> Val {
+    for i in 0..vm.vars.len() {
+        if vm.vars[i].0 == name { return vm.vars[i].1.clone() }
+    }
+    Val {}
+}
+
+priv fn Svm.halt(mut vm: Svm, why: str) {
+    if vm.halted { return }
+    vm.halted = true
+    vm.run.aborted = why.clone()
+}
+
+/// Advances one interpreter step. Steps are bounded by the remaining
+/// instruction allowance without spending it, so pure computation (loops with
+/// no timeline API calls) still stops and reports the budget limit.
+priv fn Svm.tick(mut vm: Svm) -> bool {
+    if vm.halted { return false }
+    if vm.budget.cancelled {
+        vm.budget.aborts += 1
+        vm.halt(SCRIPT_CANCELLED_MSG)
+        return false
+    }
+    vm.steps += 1
+    if vm.steps > vm.budget.remaining.to_u64() {
+        vm.budget.aborts += 1
+        vm.halt(SCRIPT_LIMIT_MSG)
+        return false
+    }
+    true
+}
+
+priv fn Svm.charge(mut vm: Svm, cost: i64) -> bool {
+    if vm.halted { return false }
+    if vm.budget.cancelled {
+        vm.budget.aborts += 1
+        vm.halt(SCRIPT_CANCELLED_MSG)
+        return false
+    }
+    vm.budget.remaining -= cost
+    if vm.budget.remaining <= 0 {
+        vm.budget.aborts += 1
+        vm.halt(SCRIPT_LIMIT_MSG)
+        return false
+    }
+    true
+}
+
+priv fn Svm.binary(mut vm: Svm, op: u32, l: Val, r: Val) -> Val {
+    if op == B_AND {
+        if !truthy(l) { return l.clone() }
+        return r.clone()
+    }
+    if op == B_OR {
+        if truthy(l) { return l.clone() }
+        return r.clone()
+    }
+    if op == B_ADD {
+        if l.kind == V_STR || r.kind == V_STR {
+            return val_str("${to_text(l)}${to_text(r)}")
+        }
+        return val_num(num_of(l) + num_of(r))
+    }
+    if op == B_SUB { return val_num(num_of(l) - num_of(r)) }
+    if op == B_MUL { return val_num(num_of(l) * num_of(r)) }
+    if op == B_DIV { return val_num(num_of(l) / num_of(r)) }
+    if op == B_MOD { let a = num_of(l); let b = num_of(r); let q = (a / b).to_i64().to_f64(); return val_num(a - q * b) }
+    if op == B_EQ || op == B_NE {
+        let same = if l.kind == V_STR && r.kind == V_STR { l.text == r.text }
+            else if l.kind == V_UNDEF || r.kind == V_UNDEF { l.kind == r.kind }
+            else if l.kind == V_STR || r.kind == V_STR { to_text(l) == to_text(r) }
+            else { let a = num_of(l); let b = num_of(r); a == b }
+        return val_bool(if op == B_EQ { same } else { !same })
+    }
+    let a = num_of(l)
+    let b = num_of(r)
+    if op == B_LT { return val_bool(a < b) }
+    if op == B_LE { return val_bool(a <= b) }
+    if op == B_GT { return val_bool(a > b) }
+    if op == B_GE { return val_bool(a >= b) }
+    val_bool(false)
+}
+
+priv fn Svm.call_api(mut vm: Svm, name: str, args: Vec<Val>, mut p: Project) -> Val {
+    let n = args.len()
+    let a0 = if n > 0 { num_of(args[0]) } else { 0.0 }
+    let a1 = if n > 1 { num_of(args[1]) } else { 0.0 }
+    let a2 = if n > 2 { num_of(args[2]) } else { 0.0 }
+    if name == "setKey" && n == 3 {
+        let op = ScriptOp { kind: OP_SET_KEY, prop: if a0 < 0.0 { 0 } else { a0.to_u32() }, t: a1.to_f32(), v: a2.to_f32() }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "toggleKey" && n == 2 {
+        let op = ScriptOp { kind: OP_TOGGLE_KEY, prop: if a0 < 0.0 { 0 } else { a0.to_u32() }, t: a1.to_f32() }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "moveLayer" && n == 3 {
+        let op = ScriptOp { kind: OP_MOVE_LAYER, t: a0.to_f32(), v: a1.to_f32(), t1: a2.to_f32() }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "scaleLayer" && n == 2 {
+        let op = ScriptOp { kind: OP_SCALE_LAYER, t: a0.to_f32(), v: a1.to_f32() }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "fadeOut" && n == 2 {
+        let op = ScriptOp { kind: OP_FADE_OUT, t: a0.to_f32(), t1: a1.to_f32() }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "wait" && n == 1 {
+        let frames = if a0 < 0.0 { 0 } else { a0.to_u64() }
+        let op = ScriptOp { kind: OP_WAIT, frames }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    if name == "log" && n == 1 {
+        let op = ScriptOp { kind: OP_LOG, text: to_text(args[0]) }
+        vm.apply_and_charge(mut p, op)
+        return Val {}
+    }
+    vm.halt("Unknown function ${name}")
+    Val {}
+}
+
+priv fn Svm.apply_and_charge(mut vm: Svm, mut p: Project, op: ScriptOp) {
+    if vm.halted { return }
+    if !vm.charge(op_cost(op)) { return }
+    apply_op(mut p, op, mut vm.run)
+    vm.run.applied += 1
+    vm.run.total += 1
+}
+
+priv fn Svm.eval(mut vm: Svm, id: u64, mut p: Project) -> Val {
+    if !vm.tick() { return Val {} }
+    let kind = vm.prog.exprs[id].kind
+    if kind == E_NUM { let n = vm.prog.exprs[id].num; return val_num(n) }
+    if kind == E_STR { let s = vm.prog.exprs[id].text.clone(); return val_str(s) }
+    if kind == E_VAR { return vm.get_var(vm.prog.exprs[id].text) }
+    if kind == E_BOOL { let n = vm.prog.exprs[id].num; return val_bool(n != 0.0) }
+    if kind == E_UNDEF { return Val {} }
+    if kind == E_UNARY {
+        let op = vm.prog.exprs[id].op
+        let a = vm.prog.exprs[id].a
+        let v = vm.eval(a, mut p)
+        if vm.halted { return Val {} }
+        if op == U_NOT { return val_bool(!truthy(v)) }
+        if op == U_NEG { return val_num(0.0 - num_of(v)) }
+        return val_num(num_of(v))
+    }
+    if kind == E_BIN {
+        let op = vm.prog.exprs[id].op
+        let a = vm.prog.exprs[id].a
+        let b = vm.prog.exprs[id].b
+        let l = vm.eval(a, mut p)
+        if vm.halted { return Val {} }
+        if op == B_AND && !truthy(l) { return l }
+        if op == B_OR && truthy(l) { return l }
+        let r = vm.eval(b, mut p)
+        if vm.halted { return Val {} }
+        return vm.binary(op, l, r)
+    }
+    if kind == E_CALL {
+        let name = vm.prog.exprs[id].text.clone()
+        let kids = vm.prog.exprs[id].kids.clone()
+        let args: Vec<Val> = []
+        for k in kids {
+            args.push(vm.eval(k, mut p))
+            if vm.halted { return Val {} }
+        }
+        return vm.call_api(name, args, mut p)
+    }
+    Val {}
+}
+
+/// Updates `name` in place when the variable exists, otherwise appends it.
+/// The name is read straight from the statement arena, so repeated loop
+/// assignments never allocate new strings.
+priv fn Svm.set_var_from(mut vm: Svm, stmt: u64, move v: Val) {
+    for i in 0..vm.vars.len() {
+        if vm.vars[i].0 == vm.prog.stmts[stmt].name {
+            vm.vars[i].1 = v
+            return
+        }
+    }
+    let name = vm.prog.stmts[stmt].name.clone()
+    vm.vars.push((name, v))
+}
+
+/// Executes one of a statement's two child lists without copying it.
+/// `tail == false` is the main body / consequent, `tail == true` the else branch.
+priv fn Svm.exec_body(mut vm: Svm, stmt: u64, tail: bool, mut p: Project) {
+    let len = if tail { vm.prog.stmts[stmt].other.len() } else { vm.prog.stmts[stmt].body.len() }
+    let i: u64 = 0
+    while i < len {
+        if vm.halted || vm.signal != SIG_NONE { return }
+        let child = if tail { vm.prog.stmts[stmt].other[i] } else { vm.prog.stmts[stmt].body[i] }
+        vm.exec_stmt(child, mut p)
+        i += 1
+    }
+}
+
+priv fn Svm.exec_stmt(mut vm: Svm, id: u64, mut p: Project) {
+    if !vm.tick() { return }
+    let kind = vm.prog.stmts[id].kind
+    if kind == ST_LET || kind == ST_ASSIGN {
+        let e = vm.prog.stmts[id].expr
+        let v = vm.eval(e, mut p)
+        if !vm.halted { vm.set_var_from(id, v) }
+    } else if kind == ST_EXPR {
+        let e = vm.prog.stmts[id].expr
+        let _ = vm.eval(e, mut p)
+    } else if kind == ST_BLOCK {
+        vm.exec_body(id, false, mut p)
+    } else if kind == ST_IF {
+        let e = vm.prog.stmts[id].expr
+        let has_else = vm.prog.stmts[id].has_else
+        let c = vm.eval(e, mut p)
+        if vm.halted { return }
+        if truthy(c) {
+            vm.exec_body(id, false, mut p)
+        } else if has_else {
+            vm.exec_body(id, true, mut p)
+        }
+    } else if kind == ST_WHILE {
+        let e = vm.prog.stmts[id].expr
+        while !vm.halted && vm.signal == SIG_NONE {
+            if !vm.tick() { return }
+            let c = vm.eval(e, mut p)
+            if vm.halted { return }
+            if !truthy(c) { break }
+            vm.exec_body(id, false, mut p)
+            if vm.signal == SIG_BREAK { vm.signal = SIG_NONE; break }
+            if vm.signal == SIG_CONTINUE { vm.signal = SIG_NONE }
+        }
+    } else if kind == ST_BREAK {
+        vm.signal = SIG_BREAK
+    } else if kind == ST_CONTINUE {
+        vm.signal = SIG_CONTINUE
+    } else if kind == ST_RETURN {
+        let e = vm.prog.stmts[id].expr
+        let v = if e != 0 { vm.eval(e, mut p) } else { Val {} }
+        if !vm.halted {
+            vm.ret = v
+            vm.signal = SIG_RETURN
+        }
+    }
+}
+
+/// Parses and runs `source` against the selected layer of `p`, charging the
+/// instruction budget through RunBudget.observe's rules before every API call.
+pub fn run_source(mut p: Project, mut budget: RunBudget, source: str) -> ScriptRun {
+    let toks = lex(source)
+    let ps = Parser { toks }
+    parse_program(mut ps)
+    if ps.err.len() > 0 {
+        let run = ScriptRun { aborted: "Script syntax error: ${ps.err}" }
+        run.remaining = budget.remaining
+        return run
+    }
+    let vm = Svm { prog: ps.prog, budget, run: ScriptRun {} }
+    let len = vm.prog.body.len()
+    let i: u64 = 0
+    while i < len {
+        if vm.halted || vm.signal != SIG_NONE { break }
+        let child = vm.prog.body[i]
+        vm.exec_stmt(child, mut p)
+        i += 1
+    }
+    budget.remaining = vm.budget.remaining
+    budget.aborts = vm.budget.aborts
+    vm.run.remaining = vm.budget.remaining
+    vm.run
+}
