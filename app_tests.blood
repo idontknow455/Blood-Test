@@ -563,3 +563,259 @@ test "app: renders and navigates under the Android environment" {
     t.tap("nav/app/ui/edit/hero/transport/play")
     assert t.app.state.transport.playing == false
 }
+
+test "editor: animation presets, easing cycle, trim and typed keys are undoable" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
+    // Quick animation presets write editable keys starting at the playhead.
+    t.tap("nav/app/ui/edit/anims/anim_row/anim_slide_left")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Applied Slide Left to Moon Clip"
+    assert t.app.state.project.layers[2].pos_x.len() == 5
+    assert t.app.state.project.layers[2].pos_x.value_at(1.2) > 100.0
+    assert t.text("nav/app/ui/edit/insp/kp_1/ease") == "Ease Out"
+    // Easing cycles from the inspector row and the choice is announced.
+    t.tap("nav/app/ui/edit/insp/kp_1/ease")
+    assert t.text("nav/app/ui/edit/insp/kp_1/ease") == "Ease In Out"
+    assert t.text("nav/app/ui/edit/hero/notice") == "Position X easing: Ease In Out"
+    t.tap("nav/app/ui/edit/insp/kp_1/ease")
+    assert t.text("nav/app/ui/edit/insp/kp_1/ease") == "Hold"
+    t.tap("nav/app/ui/edit/insp/kp_1/ease")
+    assert t.text("nav/app/ui/edit/insp/kp_1/ease") == "Linear"
+    t.tap("nav/app/ui/edit/insp/kp_1/ease")
+    assert t.text("nav/app/ui/edit/insp/kp_1/ease") == "Ease In"
+    // Fade Out preset, then undo restores the track.
+    t.tap("nav/app/ui/edit/anims/anim_row/anim_fade_out")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Applied Fade Out to Moon Clip"
+    assert t.app.state.project.layers[2].opacity.len() == 5
+    assert t.app.state.project.layers[2].opacity.value_at(1.7) == 0.0
+    t.tap("nav/app/ui/edit/layers/layers_head/undo")
+    assert t.app.state.project.layers[2].opacity.len() == 3
+    assert t.text("nav/app/ui/edit/hero/notice") == "Undid last edit"
+    // Locked layers refuse presets.
+    t.tap("nav/app/ui/edit/layers/layer_3/top/lock")
+    t.tap("nav/app/ui/edit/anims/anim_row/anim_pop")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Layer is locked"
+    t.tap("nav/app/ui/edit/layers/layer_3/top/lock")
+    // Default easing from settings is used when adding a key.
+    t.tap("nav/app/ui/tabs/t4")
+    t.tap("nav/app/ui/settings/appearance/easing_row/ease_ease_out")
+    assert t.app.state.settings.default_easing == "ease_out"
+    t.tap("nav/app/ui/tabs/t0")
+    let keys0 = t.app.state.project.key_count()
+    t.tap("nav/app/ui/edit/insp/kp_2/key")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Position Y key added"
+    assert t.app.state.project.key_count() == keys0 + 1
+    let k = t.app.state.project.layers[2].pos_y.index_near(1.2) ?? 0
+    assert t.app.state.project.layers[2].pos_y.keys[k].interp is .EaseOut
+    t.tap("nav/app/ui/edit/insp/kp_2/key")
+    assert t.app.state.project.key_count() == keys0
+    // Trim in and out from the playhead.
+    t.tap("nav/app/ui/edit/layers/layer_ops/trim_in")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Trimmed start to 1.20s"
+    assert t.app.state.project.layers[2].start == 1.2
+    assert t.text("nav/app/ui/edit/layers/layer_3/meta").starts_with("1.20-8.00s")
+    t.tap("nav/app/ui/edit/layers/layer_ops/trim_out")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Playhead must be after the layer start"
+    t.slide("nav/app/ui/edit/hero/scrub", 0.4)
+    t.tap("nav/app/ui/edit/layers/layer_ops/trim_out")
+    assert t.text("nav/app/ui/edit/hero/notice") == "Trimmed end to 4.00s"
+    assert t.app.state.project.layers[2].end == 4.0
+    assert t.text("nav/app/ui/edit/layers/layer_3/meta").starts_with("1.20-4.00s")
+}
+
+test "fx: colour grade, layer effects and export plan stay in sync" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
+    t.tap("nav/app/ui/tabs/t2")
+    let key_plain = t.text("nav/app/ui/export/plan/key_full")
+    assert t.text("nav/app/ui/export/pipeline/row_grade") == "Colour grade: None | 0 grade controls active"
+    assert t.text("nav/app/ui/export/pipeline/row_effects") == "Effects: 0 active across 3 layers"
+    t.tap("nav/app/ui/tabs/t1")
+    assert t.text("nav/app/ui/fx/grade/head/look_label") == "None"
+    assert t.text("nav/app/ui/fx/grade/grade_foot/active") == "0 grade controls active"
+    assert t.text("nav/app/ui/fx/layer_fx/target") == "Moon Clip | 0 effects active"
+    // Look chips select a grade look.
+    t.tap("nav/app/ui/fx/grade/look_row/look_cyber")
+    assert t.app.state.project.look == "cyber"
+    assert t.text("nav/app/ui/fx/grade/head/look_label") == "Cyber"
+    assert t.text("nav/app/ui/fx/grade/grade_foot/active") == "1 grade controls active"
+    // Grade sliders map to real values.
+    t.slide("nav/app/ui/fx/grade/exposure", 0.75)
+    assert t.text("nav/app/ui/fx/grade/exposure_head/exposure_label") == "+1.00 EV"
+    assert t.app.state.project.exposure == 1.0
+    t.slide("nav/app/ui/fx/grade/contrast", 0.75)
+    assert t.text("nav/app/ui/fx/grade/contrast_head/contrast_label") == "+50%"
+    assert t.app.state.project.contrast == 0.5
+    t.slide("nav/app/ui/fx/grade/saturation", 0.25)
+    assert t.text("nav/app/ui/fx/grade/saturation_head/saturation_label") == "-50%"
+    assert t.app.state.project.saturation == -0.5
+    t.slide("nav/app/ui/fx/grade/temp", 1.0)
+    assert t.text("nav/app/ui/fx/grade/temp_head/temp_label") == "+100%"
+    assert t.app.state.project.temperature == 1.0
+    t.slide("nav/app/ui/fx/grade/tint", 0.0)
+    assert t.text("nav/app/ui/fx/grade/tint_head/tint_label") == "-100%"
+    assert t.app.state.project.tint == -1.0
+    t.slide("nav/app/ui/fx/grade/vignette", 0.5)
+    assert t.text("nav/app/ui/fx/grade/vignette_head/vignette_label") == "50%"
+    t.slide("nav/app/ui/fx/grade/grain", 0.25)
+    assert t.text("nav/app/ui/fx/grade/grain_head/grain_label") == "25%"
+    assert t.text("nav/app/ui/fx/grade/grade_foot/active") == "8 grade controls active"
+    // Layer effect stack on the selected layer.
+    t.slide("nav/app/ui/fx/layer_fx/l_bright", 0.75)
+    assert t.text("nav/app/ui/fx/layer_fx/l_bright_head/l_bright_label") == "+50%"
+    assert t.app.state.project.layers[2].fx_brightness == 0.5
+    t.slide("nav/app/ui/fx/layer_fx/l_contrast", 0.25)
+    assert t.text("nav/app/ui/fx/layer_fx/l_contrast_head/l_contrast_label") == "-50%"
+    assert t.app.state.project.layers[2].fx_contrast == -0.5
+    t.slide("nav/app/ui/fx/layer_fx/l_sat", 1.0)
+    assert t.text("nav/app/ui/fx/layer_fx/l_sat_head/l_sat_label") == "+100%"
+    assert t.app.state.project.layers[2].fx_saturation == 1.0
+    t.slide("nav/app/ui/fx/layer_fx/l_blur", 0.5)
+    assert t.text("nav/app/ui/fx/layer_fx/l_blur_head/l_blur_label") == "25 px"
+    assert t.app.state.project.layers[2].fx_blur_px == 25.0
+    t.slide("nav/app/ui/fx/layer_fx/l_glow", 0.4)
+    assert t.text("nav/app/ui/fx/layer_fx/l_glow_head/l_glow_label") == "40%"
+    assert t.app.state.project.layers[2].fx_glow == 0.4
+    assert t.text("nav/app/ui/fx/layer_fx/target") == "Moon Clip | 5 effects active"
+    // Export plan reflects the grade and the content key changes.
+    t.tap("nav/app/ui/tabs/t2")
+    assert t.text("nav/app/ui/export/pipeline/row_grade") == "Colour grade: Cyber | 8 grade controls active"
+    assert t.text("nav/app/ui/export/pipeline/row_effects") == "Effects: 13 active across 3 layers"
+    assert t.text("nav/app/ui/export/plan/key_full") != key_plain
+    // Resets restore neutral defaults.
+    t.tap("nav/app/ui/tabs/t1")
+    t.tap("nav/app/ui/fx/grade/grade_foot/grade_reset")
+    assert t.text("nav/app/ui/fx/grade/grade_foot/active") == "0 grade controls active"
+    assert t.app.state.project.look == "none"
+    assert t.app.state.project.exposure == 0.0
+    t.tap("nav/app/ui/fx/layer_fx/head/layer_reset")
+    assert t.text("nav/app/ui/fx/layer_fx/target") == "Moon Clip | 0 effects active"
+    assert t.app.state.project.layers[2].fx_blur_px == 0.0
+    // Locked layers ignore layer effect sliders.
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/layers/layer_3/top/lock")
+    t.tap("nav/app/ui/tabs/t1")
+    t.slide("nav/app/ui/fx/layer_fx/l_glow", 0.5)
+    assert t.app.state.project.layers[2].fx_glow == 0.0
+    assert t.text("nav/app/ui/fx/layer_fx/target") == "Moon Clip | 0 effects active"
+}
+
+test "scripts: custom source editor runs scripts, reports errors and persists" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
+    // Turn autosave off so the settings write is the most recent storage call.
+    t.tap("nav/app/ui/tabs/t4")
+    assert t.text("nav/app/ui/settings/appearance/toggle_row/autosave_label") == "Autosave on"
+    t.flip("nav/app/ui/settings/appearance/toggle_row/autosave", false)
+    assert t.app.state.settings.autosave == false
+    assert t.text("nav/app/ui/settings/appearance/toggle_row/autosave_label") == "Autosave off"
+    t.tap("nav/app/ui/tabs/t3")
+    assert t.app.state.settings.custom_script == core.default_custom_script()
+    assert t.text("nav/app/ui/scripts/custom/head/meta") == "Editable source"
+    let src = "let i = 0; while (i < 3) { setKey(3, i * 0.5, 1.0 + i * 0.1); i += 1; } log(\"Ramp done\");"
+    t.type_text("nav/app/ui/scripts/custom/source", src)
+    assert t.app.state.settings.custom_script == src
+    t.tap("nav/app/ui/scripts/custom/custom_actions/run_custom")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran custom: 4 ops applied"
+    assert t.text("nav/app/ui/scripts/output/log_0") == "Scale = 1.00x @ 0.00s"
+    assert t.text("nav/app/ui/scripts/output/log_1") == "Scale = 1.10x @ 0.50s"
+    assert t.text("nav/app/ui/scripts/output/log_2") == "Scale = 1.20x @ 1.00s"
+    assert t.text("nav/app/ui/scripts/output/log_3") == "Ramp done"
+    assert t.app.state.project.key_count() == 31
+    assert t.app.state.budget.remaining == 150000000 - 8000000
+    // Settings with the custom source are written through the storage bridge.
+    let saved = t.called("storage", "set")
+    assert saved.starts_with("[\"tsuki_settings\",")
+    assert saved.contains("custom_script")
+    assert saved.contains("Ramp done")
+    // The custom script edit is undoable from the editor.
+    t.tap("nav/app/ui/tabs/t0")
+    t.tap("nav/app/ui/edit/layers/layers_head/undo")
+    assert t.app.state.project.key_count() == 29
+    t.tap("nav/app/ui/tabs/t3")
+    // A syntax error leaves the timeline and undo history untouched.
+    let keys_before = t.app.state.project.key_count()
+    t.type_text("nav/app/ui/scripts/custom/source", "let = 1;")
+    t.tap("nav/app/ui/scripts/custom/custom_actions/run_custom")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Custom script failed: Script syntax error: expected name (0 ops applied)"
+    assert t.app.state.project.key_count() == keys_before
+    assert t.has("nav/app/ui/scripts/output/log_empty")
+    // Cancellation aborts a custom run before any operation.
+    t.tap("nav/app/ui/scripts/engine/actions/run_cancel")
+    t.type_text("nav/app/ui/scripts/custom/source", "log(\"never\");")
+    t.tap("nav/app/ui/scripts/custom/custom_actions/run_custom")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Custom script failed: Script cancelled (0 ops applied)"
+    assert t.app.state.project.key_count() == keys_before
+    // Reset clears cancellation and the script runs normally again.
+    t.tap("nav/app/ui/scripts/engine/actions/budget_reset")
+    assert t.app.state.budget.remaining == 150000000
+    t.tap("nav/app/ui/scripts/custom/custom_actions/run_custom")
+    assert t.text("nav/app/ui/scripts/engine/status") == "Ran custom: 1 ops applied"
+    assert t.text("nav/app/ui/scripts/output/log_0") == "never"
+    assert t.app.state.budget.remaining == 150000000 - 2000000
+}
+
+test "settings: accent, compact, snap, easing and project setup customise the edit" {
+    let t = bone.Test.open<State, Msg>(initial(), draw, on)
+
+    // Settings auto-load fires on the first draw; answer it so it stays settled.
+    t.reply("storage", 200, "")
+    t.tap("nav/app/ui/tabs/t4")
+    // Accent and default easing choices persist immediately.
+    t.tap("nav/app/ui/settings/appearance/accent_row/accent_pink")
+    assert t.app.state.settings.accent == "pink"
+    let saved = t.called("storage", "set")
+    assert saved.starts_with("[\"tsuki_settings\",")
+    assert saved.contains("accent") && saved.contains("pink")
+    t.tap("nav/app/ui/settings/appearance/accent_row/accent_emerald")
+    assert t.app.state.settings.accent == "emerald"
+    t.tap("nav/app/ui/settings/appearance/easing_row/ease_ease_in_out")
+    assert t.app.state.settings.default_easing == "ease_in_out"
+    // Compact layout and frame snapping are switches.
+    t.flip("nav/app/ui/settings/appearance/toggle_row/compact", true)
+    assert t.text("nav/app/ui/settings/appearance/toggle_row/compact_label") == "Compact on"
+    assert t.app.state.settings.compact == true
+    t.flip("nav/app/ui/settings/appearance/toggle_row/snap", false)
+    assert t.text("nav/app/ui/settings/appearance/toggle_row/snap_label") == "Frame snap off"
+    assert t.app.state.settings.ruler_snapped == false
+    // With snapping off a scrub lands on the exact slider time...
+    t.tap("nav/app/ui/tabs/t0")
+    t.slide("nav/app/ui/edit/hero/scrub", 0.333)
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:03:09"
+    // ...and snapping it back on quantises the scrub to whole frames.
+    t.tap("nav/app/ui/tabs/t4")
+    t.flip("nav/app/ui/settings/appearance/toggle_row/snap", true)
+    t.tap("nav/app/ui/tabs/t0")
+    t.slide("nav/app/ui/edit/hero/scrub", 0.333)
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:03:10"
+    // Project name, frame size, frame rate and duration.
+    t.tap("nav/app/ui/tabs/t4")
+    t.type_text("nav/app/ui/settings/project/name", "Midnight Cut")
+    assert t.app.state.project.name == "Midnight Cut"
+    assert t.text("nav/app/ui/settings/preferences/notice") == "Renamed project to Midnight Cut"
+    t.tap("nav/app/ui/settings/project/res_row/res_vertical")
+    assert t.app.state.project.width == 1080 && t.app.state.project.height == 1920
+    assert t.text("nav/app/ui/settings/preferences/notice") == "Frame size 1080x1920"
+    t.tap("nav/app/ui/settings/project/fps_row/fps_60")
+    assert t.app.state.project.fps == 60.0
+    assert t.text("nav/app/ui/settings/preferences/notice") == "Timeline 60 fps"
+    t.tap("nav/app/ui/settings/project/dur_row/dur_15")
+    assert t.app.state.project.duration == 15.0
+    assert t.text("nav/app/ui/settings/preferences/notice") == "Timeline 15.0s"
+    assert t.text("nav/app/ui/settings/project/proj_info") == "1080x1920 | 60 fps | 15.0 s | 900 frames"
+    // Shrinking the timeline clamps every layer inside the new range.
+    t.tap("nav/app/ui/settings/project/dur_row/dur_5")
+    assert t.text("nav/app/ui/settings/project/proj_info") == "1080x1920 | 60 fps | 5.0 s | 300 frames"
+    assert t.app.state.project.layers[1].end == 5.0
+    assert t.app.state.project.layers[2].end == 5.0
+    // The editor hero reflects the renamed project and the new frame rate.
+    t.tap("nav/app/ui/tabs/t0")
+    assert t.text("nav/app/ui/edit/hero/head/name") == "Midnight Cut"
+    assert t.text("nav/app/ui/edit/hero/preview/tc") == "00:03:20"
+}

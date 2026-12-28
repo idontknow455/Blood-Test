@@ -23,9 +23,28 @@ struct Look {
     good: bone.Color
     bad: bone.Color
     on_accent: bone.Color
+    tight: bool
 }
 
-fn look(dark: bool) -> Look {
+fn accent_dark(id: str) -> u32 {
+    let k = core.accent_norm(id)
+    if k == "pink" { 0xFF7BB0 }
+    else if k == "cyan" { 0x4FD1E8 }
+    else if k == "amber" { 0xFFB454 }
+    else if k == "emerald" { 0x45D69A }
+    else { 0x8B7CFF }
+}
+
+fn accent_light(id: str) -> u32 {
+    let k = core.accent_norm(id)
+    if k == "pink" { 0xD64287 }
+    else if k == "cyan" { 0x0E8FA8 }
+    else if k == "amber" { 0xB86A00 }
+    else if k == "emerald" { 0x0F8E58 }
+    else { 0x5A4BE8 }
+}
+
+priv fn look(dark: bool, accent_id: str, tight: bool) -> Look {
     if dark {
         Look {
             paper: bone.rgb(0x0D0E13)
@@ -34,12 +53,13 @@ fn look(dark: bool) -> Look {
             ink: bone.rgb(0xF3F5FB)
             dim: bone.rgb(0x9CA3B8)
             line: bone.rgb(0x2A2E3F)
-            accent: bone.rgb(0x8B7CFF)
+            accent: bone.rgb(accent_dark(accent_id))
             accent2: bone.rgb(0xFF7BB0)
             warn: bone.rgb(0xFFB454)
             good: bone.rgb(0x4ADE9B)
             bad: bone.rgb(0xFF6B6B)
             on_accent: bone.rgb(0xFFFFFF)
+            tight
         }
     } else {
         Look {
@@ -49,12 +69,13 @@ fn look(dark: bool) -> Look {
             ink: bone.rgb(0x14161F)
             dim: bone.rgb(0x5B6276)
             line: bone.rgb(0xD9DDEA)
-            accent: bone.rgb(0x5A4BE8)
+            accent: bone.rgb(accent_light(accent_id))
             accent2: bone.rgb(0xE24A8F)
             warn: bone.rgb(0xC97A12)
             good: bone.rgb(0x169B62)
             bad: bone.rgb(0xD64545)
             on_accent: bone.rgb(0xFFFFFF)
+            tight
         }
     }
 }
@@ -80,11 +101,13 @@ pub struct State {
     script_log: Vec<str> = []
     script_status: str = "Pick a script to run on the selected layer"
     notice: str = "Welcome to Tsuki"
+    dirty: bool = false
 }
 
 pub fn initial() -> State {
     let s = State {}
     s.loading_settings = true
+    s.settings.custom_script = core.default_custom_script()
     s
 }
 
@@ -109,6 +132,10 @@ pub enum Msg {
     ToggleVisible(u64)
     ToggleLock(u64)
     ToggleKey(u32)
+    CycleEase(u32)
+    TrimStart
+    TrimEnd
+    ApplyAnim(str)
     Undo
     Redo
     // Effects
@@ -120,16 +147,42 @@ pub enum Msg {
     SetShutter(f32)
     SetSamples(f32)
     ResetFx
+    SetLook(str)
+    SetExposure(f32)
+    SetContrast(f32)
+    SetSaturation(f32)
+    SetTemp(f32)
+    SetTint(f32)
+    SetVignette(f32)
+    SetGrain(f32)
+    ResetGrade
+    SetLayerBright(f32)
+    SetLayerContrast(f32)
+    SetLayerSaturation(f32)
+    SetLayerBlur(f32)
+    SetLayerGlow(f32)
+    ResetLayerFx
     // Export
     PickPreset(str)
     // Scripts
     RunScript(str)
+    SetCustomScript(str)
+    RunCustom
     ResetBudget
     CancelRun
     ClearLog
     // Settings
     ToggleTheme
     ToggleMoveStyle
+    SetAutosave(bool)
+    SetSnap(bool)
+    SetCompact(bool)
+    PickAccent(str)
+    PickDefaultEasing(str)
+    RenameProject(str)
+    PickResolution(u32, u32)
+    PickFps(f32)
+    PickDuration(f32)
     SaveProject
     LoadProject
     ProjectLoaded(str)
@@ -162,6 +215,63 @@ fn State.load_settings(mut s: State) {
 fn State.touch(mut s: State) {
     let preset = s.export_preset.clone()
     s.plan = core.export_plan(s.project, preset)
+    s.dirty = true
+}
+
+fn State.key_ease(s: State) -> core.Interp {
+    core.easing_from_name(s.settings.default_easing)
+}
+
+/// Quantises a 0..1 slider to a step count in [lo, hi].
+fn slider_quant(x: f32, lo: f32, hi: f32, steps: f32) -> f32 {
+    let u = core.clamp_f32(x, 0.0, 1.0)
+    let raw = lo + u * (hi - lo)
+    let step = (hi - lo) / steps
+    let q = (raw / step).round() * step
+    if q < lo { lo } else if q > hi { hi } else { q }
+}
+
+fn State.snap_anim(mut s: State, id: str) {
+    if s.project.selected_layer() is .Some(l) {
+        if l.locked {
+            s.notice = "Layer is locked"
+            return
+        }
+        let lname = l.name.clone()
+        s.snap()
+        if core.apply_anim(mut s.project, l.id, id) {
+            let nm = id.clone()
+            for a in core.anim_presets() {
+                if a.id == id { nm = a.name.clone() }
+            }
+            s.notice = "Applied $nm to $lname"
+            s.touch()
+            return
+        }
+        s.notice = "Move the playhead inside the layer"
+    } else {
+        s.notice = "Select a layer first"
+    }
+}
+
+fn State.set_layer_fx(mut s: State, which: u32, x: f32) {
+    if s.project.selected_layer() is .None {
+        s.notice = "Select a layer first"
+        return
+    }
+    if s.project.selected_layer() is .Some(l) {
+        if l.locked {
+            s.notice = "Layer is locked"
+            return
+        }
+    }
+    let i = s.project.index()
+    if which == 0 { s.project.layers[i].fx_brightness = slider_quant(x, -1.0, 1.0, 40.0) }
+    else if which == 1 { s.project.layers[i].fx_contrast = slider_quant(x, -1.0, 1.0, 40.0) }
+    else if which == 2 { s.project.layers[i].fx_saturation = slider_quant(x, -1.0, 1.0, 40.0) }
+    else if which == 3 { s.project.layers[i].fx_blur_px = (core.clamp_f32(x, 0.0, 1.0) * core.FX_BLUR_MAX).round() }
+    else if which == 4 { s.project.layers[i].fx_glow = slider_quant(x, 0.0, 1.0, 20.0) }
+    s.touch()
 }
 
 fn State.tick(mut s: State) {
@@ -209,7 +319,12 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
             s.notice = if s.transport.loop_on { "Loop enabled" } else { "Play once" }
         }
         .Scrub(x) => {
-            let t = core.clamp_f32(x, 0.0, 1.0) * s.project.duration
+            let raw_t = core.clamp_f32(x, 0.0, 1.0) * s.project.duration
+            let t = if s.settings.ruler_snapped {
+                let fps = if s.project.fps < 1.0 { 1.0 } else { s.project.fps }
+                let fr = (raw_t * fps).round()
+                fr / fps
+            } else { raw_t }
             if s.transport.playing {
                 s.transport.scrub_begin(mut s.project, t)
                 s.transport.scrub_end()
@@ -323,8 +438,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
                 } else {
                     let id = l.id
                     let t = s.project.playhead
+                    let ease = s.key_ease()
                     s.snap()
-                    let added = s.project.toggle_key(id, prop, t)
+                    let added = s.project.toggle_key_with(id, prop, t, ease)
                     if added { s.notice = "${core.prop_label(prop)} key added" } else { s.notice = "${core.prop_label(prop)} key removed" }
                     s.touch()
                 }
@@ -332,6 +448,70 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
                 s.notice = "Select a layer first"
             }
         }
+        .CycleEase(prop) => {
+            if s.project.selected_layer() is .Some(l) {
+                if l.locked {
+                    s.notice = "Layer is locked"
+                } else {
+                    let id = l.id
+                    let t = s.project.playhead
+                    s.snap()
+                    if s.project.cycle_ease_at(id, prop, t) {
+                        let tr = s.project.layers[s.project.index()].track(prop)
+                        let lbl = "Linear"
+                        if tr.index_near(t) is .Some(k) {
+                            let nm = core.easing_label(core.easing_name(tr.keys[k].interp))
+                            lbl = nm
+                        }
+                        s.notice = "${core.prop_label(prop)} easing: $lbl"
+                        s.touch()
+                    } else {
+                        s.notice = "No ${core.prop_label(prop)} key at the playhead"
+                    }
+                }
+            } else {
+                s.notice = "Select a layer first"
+            }
+        }
+        .TrimStart => {
+            if s.project.selected_layer() is .Some(l) {
+                if l.locked {
+                    s.notice = "Layer is locked"
+                } else {
+                    let at = s.project.playhead
+                    if at >= l.end - core.MIN_LEN {
+                        s.notice = "Playhead must be before the layer end"
+                    } else {
+                        s.snap()
+                        s.project.set_bounds(l.id, at, l.end)
+                        s.notice = "Trimmed start to ${std.text.fmt_f32_fixed(at, 2)}s"
+                        s.touch()
+                    }
+                }
+            } else {
+                s.notice = "Select a layer first"
+            }
+        }
+        .TrimEnd => {
+            if s.project.selected_layer() is .Some(l) {
+                if l.locked {
+                    s.notice = "Layer is locked"
+                } else {
+                    let at = s.project.playhead
+                    if at <= l.start + core.MIN_LEN {
+                        s.notice = "Playhead must be after the layer start"
+                    } else {
+                        s.snap()
+                        s.project.set_bounds(l.id, l.start, at)
+                        s.notice = "Trimmed end to ${std.text.fmt_f32_fixed(at, 2)}s"
+                        s.touch()
+                    }
+                }
+            } else {
+                s.notice = "Select a layer first"
+            }
+        }
+        .ApplyAnim(id) => { s.snap_anim(id) }
         .Undo => {
             if s.history.undo(mut s.project) {
                 s.notice = "Undid last edit"
@@ -389,6 +569,73 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
             s.project.motion_samples = 8
             s.touch()
         }
+        .SetLook(id) => {
+            s.project.look = core.normalize_look(id)
+            s.touch()
+        }
+        .SetExposure(x) => {
+            s.project.exposure = slider_quant(x, -2.0, 2.0, 80.0)
+            s.touch()
+        }
+        .SetContrast(x) => {
+            s.project.contrast = slider_quant(x, -1.0, 1.0, 40.0)
+            s.touch()
+        }
+        .SetSaturation(x) => {
+            s.project.saturation = slider_quant(x, -1.0, 1.0, 40.0)
+            s.touch()
+        }
+        .SetTemp(x) => {
+            s.project.temperature = slider_quant(x, -1.0, 1.0, 40.0)
+            s.touch()
+        }
+        .SetTint(x) => {
+            s.project.tint = slider_quant(x, -1.0, 1.0, 40.0)
+            s.touch()
+        }
+        .SetVignette(x) => {
+            s.project.vignette = slider_quant(x, 0.0, 1.0, 20.0)
+            s.touch()
+        }
+        .SetGrain(x) => {
+            s.project.grain = slider_quant(x, 0.0, 1.0, 20.0)
+            s.touch()
+        }
+        .ResetGrade => {
+            s.project.look = "none"
+            s.project.exposure = 0.0
+            s.project.contrast = 0.0
+            s.project.saturation = 0.0
+            s.project.temperature = 0.0
+            s.project.tint = 0.0
+            s.project.vignette = 0.0
+            s.project.grain = 0.0
+            s.notice = "Colour grade reset"
+            s.touch()
+        }
+        .SetLayerBright(x) => { s.set_layer_fx(0, x) }
+        .SetLayerContrast(x) => { s.set_layer_fx(1, x) }
+        .SetLayerSaturation(x) => { s.set_layer_fx(2, x) }
+        .SetLayerBlur(x) => { s.set_layer_fx(3, x) }
+        .SetLayerGlow(x) => { s.set_layer_fx(4, x) }
+        .ResetLayerFx => {
+            if s.project.selected_layer() is .Some(l) {
+                if l.locked {
+                    s.notice = "Layer is locked"
+                } else {
+                    let i = s.project.index()
+                    s.project.layers[i].fx_brightness = 0.0
+                    s.project.layers[i].fx_contrast = 0.0
+                    s.project.layers[i].fx_saturation = 0.0
+                    s.project.layers[i].fx_blur_px = 0.0
+                    s.project.layers[i].fx_glow = 0.0
+                    s.notice = "Layer effects reset"
+                    s.touch()
+                }
+            } else {
+                s.notice = "Select a layer first"
+            }
+        }
 
         .PickPreset(id) => {
             s.export_preset = move id
@@ -406,6 +653,33 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
             }
             s.touch()
             cmds.haptic(.Light)
+        }
+        .SetCustomScript(text) => {
+            s.settings.custom_script = move text
+            s.save_settings(mut cmds)
+        }
+        .RunCustom => {
+            let src = s.settings.custom_script.clone()
+            // Run against a copy first so a script that fails before applying anything
+            // leaves the timeline and undo history untouched.
+            let staged = s.project.clone()
+            let run = core.run_source(mut staged, mut s.budget, src)
+            s.script_log = run.log.clone()
+            if run.ok() {
+                s.snap()
+                s.project = staged
+                s.script_status = "Ran custom: ${run.applied} ops applied"
+                s.touch()
+            } else if run.applied > 0 {
+                s.snap()
+                s.project = staged
+                s.script_status = "Custom script failed: ${run.aborted} (${run.applied} ops applied)"
+                s.touch()
+            } else {
+                s.script_status = "Custom script failed: ${run.aborted} (0 ops applied)"
+            }
+            cmds.haptic(.Light)
+            s.save_settings(mut cmds)
         }
         .ResetBudget => {
             s.budget.reset()
@@ -427,6 +701,55 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
         .ToggleMoveStyle => {
             s.settings.move_style = if s.settings.move_style == "transform" { "tsuki" } else { "transform" }
             s.save_settings(mut cmds)
+        }
+        .SetAutosave(on) => {
+            s.settings.autosave = on
+            s.notice = if on { "Autosave enabled" } else { "Autosave disabled" }
+            s.save_settings(mut cmds)
+        }
+        .SetSnap(on) => {
+            s.settings.ruler_snapped = on
+            s.notice = if on { "Frame snapping enabled" } else { "Frame snapping disabled" }
+            s.save_settings(mut cmds)
+        }
+        .SetCompact(on) => {
+            s.settings.compact = on
+            s.notice = if on { "Compact layout enabled" } else { "Compact layout disabled" }
+            s.save_settings(mut cmds)
+        }
+        .PickAccent(id) => {
+            s.settings.accent = core.accent_norm(id)
+            s.notice = "Accent: ${core.accent_label(s.settings.accent)}"
+            s.save_settings(mut cmds)
+        }
+        .PickDefaultEasing(id) => {
+            s.settings.default_easing = core.easing_name(core.easing_from_name(id))
+            s.notice = "Default easing: ${core.easing_label(s.settings.default_easing)}"
+            s.save_settings(mut cmds)
+        }
+        .RenameProject(name) => {
+            let nm = if name.trim().len() == 0 { "Untitled" } else { name.trim().clone() }
+            s.project.name = nm.clone()
+            s.notice = "Renamed project to $nm"
+            s.touch()
+        }
+        .PickResolution(w, h) => {
+            s.snap()
+            s.project.set_resolution(w, h)
+            s.notice = "Frame size ${s.project.width}x${s.project.height}"
+            s.touch()
+        }
+        .PickFps(fps) => {
+            s.snap()
+            let f = s.project.set_fps(fps)
+            s.notice = "Timeline ${f.round().to_i64()} fps"
+            s.touch()
+        }
+        .PickDuration(seconds) => {
+            s.snap()
+            let d = s.project.set_duration(seconds)
+            s.notice = "Timeline ${std.text.fmt_f32_fixed(d, 1)}s"
+            s.touch()
         }
         .SettingsLoaded(body) => {
             s.loading_settings = false
@@ -455,12 +778,18 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
                 s.history.clear()
                 s.transport.pause()
                 s.touch()
+                s.dirty = false
                 s.notice = "Project loaded"
                 s.tab = 0
             } else {
                 s.notice = "No saved project found"
             }
         }
+    }
+    // Autosave writes the project through the storage bridge after any edit.
+    if s.settings.autosave && s.dirty {
+        cmds.save("tsuki_project", core.project_to_json(s.project))
+        s.dirty = false
     }
 }
 
@@ -472,8 +801,8 @@ fn card_style(lk: Look) -> bone.Style {
     bone.Style {
         background: lk.card
         radius: 16.0
-        padding: 14.0
-        gap: 10.0
+        padding: if lk.tight { 9.0 } else { 14.0 }
+        gap: if lk.tight { 6.0 } else { 10.0 }
         border_width: 1.0
         border_color: lk.line
     }
@@ -566,14 +895,28 @@ fn field_style(lk: Look) -> bone.Style {
     }
 }
 
-fn scroll_style(mut v: bone.View<Msg>) -> bone.Style {
+fn input_style(lk: Look) -> bone.Style {
+    bone.Style {
+        background: lk.card2, color: lk.ink, radius: 12.0, padding_x: 12.0, padding_y: 10.0
+        font_size: 13.0, border_width: 1.0, border_color: lk.line, min_height: 44.0
+    }
+}
+
+fn code_field_style(lk: Look) -> bone.Style {
+    bone.Style {
+        background: lk.card2, color: lk.ink, radius: 12.0, padding_x: 12.0, padding_y: 10.0
+        font_size: 12.0, font: .Mono, border_width: 1.0, border_color: lk.line, min_height: 180.0
+    }
+}
+
+fn scroll_style(lk: Look, mut v: bone.View<Msg>) -> bone.Style {
     bone.Style {
         flex: 1.0
-        padding_left: 14.0 + v.env.left
-        padding_right: 14.0 + v.env.right
-        padding_top: 10.0
-        padding_bottom: 18.0
-        gap: 12.0
+        padding_left: (if lk.tight { 9.0 } else { 14.0 }) + v.env.left
+        padding_right: (if lk.tight { 9.0 } else { 14.0 }) + v.env.right
+        padding_top: if lk.tight { 6.0 } else { 10.0 }
+        padding_bottom: if lk.tight { 12.0 } else { 18.0 }
+        gap: if lk.tight { 7.0 } else { 12.0 }
     }
 }
 
@@ -596,7 +939,7 @@ fn mono_style(lk: Look, size: f32) -> bone.Style {
 pub fn draw(s: State, mut v: bone.View<Msg>) {
     let dark = s.settings.theme != "light"
     v.env.dark = dark
-    let lk = look(dark)
+    let lk = look(dark, s.settings.accent, s.settings.compact)
     v.status_bar(if dark { .Light } else { .Dark })
     if s.transport.playing { v.every("play_tick", 33.0, .Tick) }
     if s.loading_project {
@@ -718,11 +1061,16 @@ fn inspector(s: State, lk: Look, mut v: bone.View<Msg>) {
         for pr in 0..5u32 {
             let tr = sl.track(pr)
             let near = false
-            if tr.index_near(t) is .Some(k) { near = k < tr.len() }
-            v.row("kp_${pr}", bone.Style { gap: 8.0, align: .Center, padding_y: 3.0 }, { mut v =>
-                v.text("label", core.prop_label(pr), bone.Style { font_size: 12.0, color: lk.dim, width: 72.0 })
+            let ease_lbl = "Ease"
+            if tr.index_near(t) is .Some(k) {
+                near = k < tr.len()
+                ease_lbl = core.easing_label(core.easing_name(tr.keys[k].interp))
+            }
+            v.row("kp_${pr}", bone.Style { gap: 6.0, align: .Center, padding_y: 3.0 }, { mut v =>
+                v.text("label", core.prop_label(pr), bone.Style { font_size: 12.0, color: lk.dim, width: 64.0 })
                 v.text("value", core.format_value(pr, sl.value_at(pr, t)), bone.Style { font_size: 13.0, weight: .Semibold, color: lk.ink, flex: 1.0, tabular: true })
                 v.text("count", "${tr.len()} keys", hint_style(lk))
+                v.button("ease", ease_lbl, .CycleEase(pr), micro_btn(lk, true))
                 v.button("key", if near { "Unkey" } else { "Key" }, .ToggleKey(pr), key_btn(lk, near))
             })
         }
@@ -731,7 +1079,7 @@ fn inspector(s: State, lk: Look, mut v: bone.View<Msg>) {
 }
 
 fn editor(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let base = scroll_style(mut v)
+    let base = scroll_style(lk, mut v)
     v.scroll("edit", base) { mut v =>
         let sel_tint = if s.project.layers.len() > 0 { core.layer_tint(s.project.selected) } else { 0x5B8DEF }
         let tint_c = bone.rgb(sel_tint)
@@ -796,11 +1144,23 @@ fn editor(s: State, lk: Look, mut v: bone.View<Msg>) {
                 v.row("layer_ops", bone.Style { gap: 6.0, wrap: true }, { mut v =>
                     v.button("dup", "Duplicate", .DuplicateLayer, op_btn(lk))
                     v.button("split", "Split", .SplitLayer, op_btn(lk))
+                    v.button("trim_in", "Trim In", .TrimStart, op_btn(lk))
+                    v.button("trim_out", "Trim Out", .TrimEnd, op_btn(lk))
                     v.button("up", "Raise", .MoveLayerUp, op_btn(lk))
                     v.button("down", "Lower", .MoveLayerDown, op_btn(lk))
                     v.button("del", "Delete", .DeleteLayer, danger_btn(lk))
                 })
             }
+        })
+
+        v.col("anims", card_style(lk), { mut v =>
+            v.text("title", "QUICK ANIMATIONS", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.text("hint", "One tap writes editable keyframes from the playhead on the selected layer.", hint_style(lk))
+            v.row("anim_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                for a in core.anim_presets() {
+                    v.button("anim_${a.id}", a.name, .ApplyAnim(a.id.clone()), op_btn(lk))
+                }
+            })
         })
 
         inspector(s, lk, mut v)
@@ -819,8 +1179,21 @@ fn pct_text(x: f32) -> str {
     "${(x * 100.0).round().to_i64()}%"
 }
 
+fn signed_pct(x: f32) -> str {
+    let n = (x * 100.0).round().to_i64()
+    if n > 0 { "+${n}%" } else { "${n}%" }
+}
+
+fn signed_ev(x: f32) -> str {
+    if x > 0.004 { "+${std.text.fmt_f32_fixed(x, 2)} EV" } else { "${std.text.fmt_f32_fixed(x, 2)} EV" }
+}
+
+fn value_style(lk: Look) -> bone.Style {
+    bone.Style { font_size: 12.0, weight: .Semibold, color: lk.ink, tabular: true }
+}
+
 fn effects_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let base = scroll_style(mut v)
+    let base = scroll_style(lk, mut v)
     v.scroll("fx", base) { mut v =>
         v.col("wave", card_style(lk), { mut v =>
             v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
@@ -878,6 +1251,101 @@ fn effects_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             v.text("blur_hint", "A 180 deg shutter at 30 fps blurs across 16.7 ms. Samples are accumulated around each frame time.", hint_style(lk))
         })
 
+        v.col("grade", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Colour Grade", title_style(lk))
+                v.text("look_label", core.look_label(s.project.look), bone.Style { font_size: 12.0, weight: .Bold, color: lk.accent })
+                v.space("swatch", bone.Style {
+                    width: 28.0, height: 28.0, radius: 8.0
+                    background: bone.rgb(core.grade_preview_u32(s.project))
+                    border_width: 1.0, border_color: lk.line
+                })
+            })
+            v.row("look_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                for lid in core.GRADE_LOOKS {
+                    v.button("look_${lid}", core.look_label(lid), .SetLook(lid.clone()), chip_btn(lk, s.project.look == lid))
+                }
+            })
+            v.row("exposure_head", bone.Style { align: .Center }, { mut v =>
+                v.text("exposure_title", "Exposure", title_style(lk))
+                v.text("exposure_label", signed_ev(s.project.exposure), value_style(lk))
+            })
+            v.slider("exposure", (s.project.exposure + 2.0) / 4.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetExposure(x) })
+            v.row("contrast_head", bone.Style { align: .Center }, { mut v =>
+                v.text("contrast_title", "Contrast", title_style(lk))
+                v.text("contrast_label", signed_pct(s.project.contrast), value_style(lk))
+            })
+            v.slider("contrast", (s.project.contrast + 1.0) / 2.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetContrast(x) })
+            v.row("saturation_head", bone.Style { align: .Center }, { mut v =>
+                v.text("saturation_title", "Saturation", title_style(lk))
+                v.text("saturation_label", signed_pct(s.project.saturation), value_style(lk))
+            })
+            v.slider("saturation", (s.project.saturation + 1.0) / 2.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetSaturation(x) })
+            v.row("temp_head", bone.Style { align: .Center }, { mut v =>
+                v.text("temp_title", "Temperature", title_style(lk))
+                v.text("temp_label", signed_pct(s.project.temperature), value_style(lk))
+            })
+            v.slider("temp", (s.project.temperature + 1.0) / 2.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetTemp(x) })
+            v.row("tint_head", bone.Style { align: .Center }, { mut v =>
+                v.text("tint_title", "Tint", title_style(lk))
+                v.text("tint_label", signed_pct(s.project.tint), value_style(lk))
+            })
+            v.slider("tint", (s.project.tint + 1.0) / 2.0, lk.accent, bone.Style { height: 30.0 }, { x => .SetTint(x) })
+            v.row("vignette_head", bone.Style { align: .Center }, { mut v =>
+                v.text("vignette_title", "Vignette", title_style(lk))
+                v.text("vignette_label", pct_text(s.project.vignette), value_style(lk))
+            })
+            v.slider("vignette", s.project.vignette, lk.accent, bone.Style { height: 30.0 }, { x => .SetVignette(x) })
+            v.row("grain_head", bone.Style { align: .Center }, { mut v =>
+                v.text("grain_title", "Film grain", title_style(lk))
+                v.text("grain_label", pct_text(s.project.grain), value_style(lk))
+            })
+            v.slider("grain", s.project.grain, lk.accent, bone.Style { height: 30.0 }, { x => .SetGrain(x) })
+            v.row("grade_foot", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("active", "${core.grade_active_count(s.project)} grade controls active", hint_style(lk))
+                v.button("grade_reset", "Reset grade", .ResetGrade, op_btn(lk))
+            })
+            v.text("grade_hint", "Looks apply after the manual controls; the swatch shows the current grade on a reference colour.", hint_style(lk))
+        })
+
+        v.col("layer_fx", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Layer Effects", title_style(lk))
+                v.button("layer_reset", "Reset", .ResetLayerFx, op_btn(lk))
+            })
+            if s.project.selected_layer() is .Some(sl) {
+                v.text("target", "${sl.name} | ${core.layer_effect_count(sl)} effects active", hint_style(lk))
+                v.row("l_bright_head", bone.Style { align: .Center }, { mut v =>
+                    v.text("l_bright_title", "Brightness", title_style(lk))
+                    v.text("l_bright_label", signed_pct(sl.fx_brightness), value_style(lk))
+                })
+                v.slider("l_bright", (sl.fx_brightness + 1.0) / 2.0, lk.accent2, bone.Style { height: 30.0 }, { x => .SetLayerBright(x) })
+                v.row("l_contrast_head", bone.Style { align: .Center }, { mut v =>
+                    v.text("l_contrast_title", "Contrast", title_style(lk))
+                    v.text("l_contrast_label", signed_pct(sl.fx_contrast), value_style(lk))
+                })
+                v.slider("l_contrast", (sl.fx_contrast + 1.0) / 2.0, lk.accent2, bone.Style { height: 30.0 }, { x => .SetLayerContrast(x) })
+                v.row("l_sat_head", bone.Style { align: .Center }, { mut v =>
+                    v.text("l_sat_title", "Saturation", title_style(lk))
+                    v.text("l_sat_label", signed_pct(sl.fx_saturation), value_style(lk))
+                })
+                v.slider("l_sat", (sl.fx_saturation + 1.0) / 2.0, lk.accent2, bone.Style { height: 30.0 }, { x => .SetLayerSaturation(x) })
+                v.row("l_blur_head", bone.Style { align: .Center }, { mut v =>
+                    v.text("l_blur_title", "Blur", title_style(lk))
+                    v.text("l_blur_label", "${sl.fx_blur_px.round().to_i64()} px", value_style(lk))
+                })
+                v.slider("l_blur", sl.fx_blur_px / core.FX_BLUR_MAX, lk.accent2, bone.Style { height: 30.0 }, { x => .SetLayerBlur(x) })
+                v.row("l_glow_head", bone.Style { align: .Center }, { mut v =>
+                    v.text("l_glow_title", "Glow", title_style(lk))
+                    v.text("l_glow_label", pct_text(sl.fx_glow), value_style(lk))
+                })
+                v.slider("l_glow", sl.fx_glow, lk.accent2, bone.Style { height: 30.0 }, { x => .SetLayerGlow(x) })
+                v.text("layer_hint", "Colour effects run before the project grade in order: brightness, contrast, saturation, glow. Blur stores the box-kernel radius in pixels for spatial passes.", hint_style(lk))
+            } else {
+                v.text("empty", "Select a layer to edit its brightness, contrast, saturation, blur and glow.", hint_style(lk))
+            }
+        })
+
         v.button("fx_reset", "Reset effects", .ResetFx, action_btn(lk, true))
         v.text("fx_note", "Effects are evaluated per frame from the timeline and saved with the project.", hint_style(lk))
     }
@@ -892,7 +1360,7 @@ fn mb_text(bytes: u64) -> str {
 }
 
 fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let base = scroll_style(mut v)
+    let base = scroll_style(lk, mut v)
     v.scroll("export", base) { mut v =>
         v.col("presets", card_style(lk), { mut v =>
             v.text("title", "EXPORT PRESET", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
@@ -925,6 +1393,9 @@ fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             v.text("row_bitrate", "Video bitrate: ${plan.bitrate_kbps} kbps (~${mb_text(plan.estimated_bytes)})", line_style(lk))
             v.text("row_key", "Content hash: SHA-256 over the project JSON and preset; scrubbing, selection and undo history do not change it.", hint_style(lk))
             v.text("row_fps", "Timeline duration: ${std.text.fmt_f32_fixed(plan.duration_ms.to_f32() / 1000.0, 2)} s", line_style(lk))
+            v.text("row_grade", "Colour grade: ${core.look_label(plan.look)} | ${core.grade_active_count(s.project)} grade controls active", line_style(lk))
+            v.text("row_effects", "Effects: ${plan.effect_count} active across ${s.project.layers.len()} layers", line_style(lk))
+            v.text("row_look_note", "Every grade, look and layer effect is part of the content hash, so changing one yields a new render key.", hint_style(lk))
         })
     }
 }
@@ -945,7 +1416,7 @@ fn script_card(sc: core.ScriptInfo, lk: Look, mut v: bone.View<Msg>) {
 }
 
 fn scripts_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let base = scroll_style(mut v)
+    let base = scroll_style(lk, mut v)
     v.scroll("scripts", base) { mut v =>
         v.col("engine", card_style(lk), { mut v =>
             v.text("title", "SCRIPT ENGINE", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
@@ -963,6 +1434,21 @@ fn scripts_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
         for sc in core.builtin_scripts() {
             script_card(sc, lk, mut v)
         }
+        v.col("custom", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Custom Script", title_style(lk))
+                v.text("meta", "Editable source", hint_style(lk))
+            })
+            v.text("hint", "Write keyframe scripts with let/const, if/else, while, + - * / and comparisons. API: setKey(prop, t, v), toggleKey(prop, t), moveLayer(t, dx, dy), scaleLayer(t, factor), fadeOut(t0, t1), wait(frames), log(text). Props: 0 opacity, 1 x, 2 y, 3 scale, 4 rotation.", hint_style(lk))
+            v.field("source", s.settings.custom_script.clone(), bone.Field {
+                placeholder: "// Your script runs on the selected layer"
+                multiline: true, autocorrect: false, capitalize: .None
+            }, code_field_style(lk)) { move t => .SetCustomScript(move t) }
+            v.row("custom_actions", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.button("run_custom", "Run custom script", .RunCustom, primary_btn(lk))
+                v.text("custom_note", "Saved with your settings", hint_style(lk))
+            })
+        })
         v.col("output", card_style(lk), { mut v =>
             v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
                 v.text("title", "Output", title_style(lk))
@@ -984,7 +1470,7 @@ fn scripts_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
 // ---------------------------------------------------------------------------
 
 fn settings_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
-    let base = scroll_style(mut v)
+    let base = scroll_style(lk, mut v)
     let theme_label = if s.settings.theme == "light" { "Theme: Light" } else { "Theme: Dark" }
     let move_label = if s.settings.move_style == "transform" { "Motion: Transform" } else { "Motion: Tsuki" }
     v.scroll("settings", base) { mut v =>
@@ -1003,6 +1489,62 @@ fn settings_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             })
             v.text("notice", s.notice, bone.Style { font_size: 12.0, color: lk.accent })
             v.text("pref_note", "Projects are stored as JSON on this device.", hint_style(lk))
+        })
+        v.col("appearance", card_style(lk), { mut v =>
+            v.text("title", "APPEARANCE & BEHAVIOUR", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.text("accent_title", "Accent colour", title_style(lk))
+            v.row("accent_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                for aid in core.accent_ids() {
+                    v.button("accent_${aid}", core.accent_label(aid), .PickAccent(aid.clone()), chip_btn(lk, core.accent_norm(s.settings.accent) == aid))
+                }
+            })
+            v.text("easing_title", "Default keyframe easing", title_style(lk))
+            v.row("easing_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                for eid in core.easing_ids() {
+                    v.button("ease_${eid}", core.easing_label(eid), .PickDefaultEasing(eid.clone()), chip_btn(lk, core.easing_name(core.easing_from_name(s.settings.default_easing)) == eid))
+                }
+            })
+            v.row("toggle_row", bone.Style { align: .Center, gap: 10.0, wrap: true }, { mut v =>
+                v.switch("autosave", s.settings.autosave, lk.accent) { on => .SetAutosave(on) }
+                v.text("autosave_label", if s.settings.autosave { "Autosave on" } else { "Autosave off" }, line_style(lk))
+                v.switch("snap", s.settings.ruler_snapped, lk.accent) { on => .SetSnap(on) }
+                v.text("snap_label", if s.settings.ruler_snapped { "Frame snap on" } else { "Frame snap off" }, line_style(lk))
+                v.switch("compact", s.settings.compact, lk.accent) { on => .SetCompact(on) }
+                v.text("compact_label", if s.settings.compact { "Compact on" } else { "Compact off" }, line_style(lk))
+            })
+            v.text("appearance_hint", "Autosave writes the project to device storage after every edit. Frame snap quantises scrubbing to the project frame rate. Compact layout tightens spacing.", hint_style(lk))
+        })
+        v.col("project", card_style(lk), { mut v =>
+            v.text("title", "PROJECT SETUP", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.text("name_title", "Project name", title_style(lk))
+            v.field("name", s.project.name.clone(), bone.Field { placeholder: "Project name", autocorrect: false }, input_style(lk)) { move t => .RenameProject(move t) }
+            v.text("res_title", "Frame size", title_style(lk))
+            v.row("res_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                let w = s.project.width
+                let h = s.project.height
+                v.button("res_720p", "1280x720", .PickResolution(1280, 720), chip_btn(lk, w == 1280 && h == 720))
+                v.button("res_1080p", "1920x1080", .PickResolution(1920, 1080), chip_btn(lk, w == 1920 && h == 1080))
+                v.button("res_vertical", "1080x1920", .PickResolution(1080, 1920), chip_btn(lk, w == 1080 && h == 1920))
+                v.button("res_square", "1080x1080", .PickResolution(1080, 1080), chip_btn(lk, w == 1080 && h == 1080))
+                v.button("res_4k", "3840x2160", .PickResolution(3840, 2160), chip_btn(lk, w == 3840 && h == 2160))
+            })
+            v.text("fps_title", "Timeline frame rate", title_style(lk))
+            v.row("fps_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.button("fps_24", "24 fps", .PickFps(24.0), chip_btn(lk, s.project.fps == 24.0))
+                v.button("fps_30", "30 fps", .PickFps(30.0), chip_btn(lk, s.project.fps == 30.0))
+                v.button("fps_60", "60 fps", .PickFps(60.0), chip_btn(lk, s.project.fps == 60.0))
+                v.button("fps_120", "120 fps", .PickFps(120.0), chip_btn(lk, s.project.fps == 120.0))
+            })
+            v.text("dur_title", "Timeline duration", title_style(lk))
+            v.row("dur_row", bone.Style { gap: 6.0, wrap: true }, { mut v =>
+                v.button("dur_5", "5 s", .PickDuration(5.0), chip_btn(lk, s.project.duration == 5.0))
+                v.button("dur_10", "10 s", .PickDuration(10.0), chip_btn(lk, s.project.duration == 10.0))
+                v.button("dur_15", "15 s", .PickDuration(15.0), chip_btn(lk, s.project.duration == 15.0))
+                v.button("dur_30", "30 s", .PickDuration(30.0), chip_btn(lk, s.project.duration == 30.0))
+                v.button("dur_60", "60 s", .PickDuration(60.0), chip_btn(lk, s.project.duration == 60.0))
+            })
+            v.text("proj_info", "${s.project.width}x${s.project.height} | ${s.project.fps.round().to_i64()} fps | ${std.text.fmt_f32_fixed(s.project.duration, 1)} s | ${s.project.total_frames()} frames", mono_style(lk, 12.0))
+            v.text("proj_hint", "Changing duration keeps every layer, keyframe and the playhead inside the new range. All setup values are saved with the project and used by export.", hint_style(lk))
         })
     }
 }

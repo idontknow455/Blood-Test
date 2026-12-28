@@ -1,0 +1,180 @@
+/// Animated presets: one-tap entrance, exit and motion keyframe recipes.
+///
+/// Each preset starts at the playhead and ends at the layer's out point (or at
+/// the preset's natural duration, whichever comes first). Keys are real
+/// keyframes on the layer's existing tracks, so they stay fully editable,
+/// survive undo/redo and serialise to the project JSON.
+namespace core
+
+pub const ANIM_X_OFFSET: f32 = 240.0
+pub const ANIM_Y_OFFSET: f32 = 160.0
+pub const ANIM_DEFAULT_DUR: f32 = 0.55
+
+pub struct AnimPreset {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub duration: f32 = 0.55
+}
+
+pub fn anim_presets() -> Vec<AnimPreset> {
+    let out: Vec<AnimPreset> = []
+    out.push(AnimPreset { id: "fade_in", name: "Fade In", description: "Opacity 0 to its current value.", duration: 0.5 })
+    out.push(AnimPreset { id: "fade_out", name: "Fade Out", description: "Opacity from current to 0.", duration: 0.5 })
+    out.push(AnimPreset { id: "slide_left", name: "Slide Left", description: "Ease in from the right to rest.", duration: 0.55 })
+    out.push(AnimPreset { id: "slide_right", name: "Slide Right", description: "Ease in from the left to rest.", duration: 0.55 })
+    out.push(AnimPreset { id: "slide_up", name: "Slide Up", description: "Rise into place from below.", duration: 0.55 })
+    out.push(AnimPreset { id: "slide_down", name: "Slide Down", description: "Drop into place from above.", duration: 0.55 })
+    out.push(AnimPreset { id: "zoom_in", name: "Zoom In", description: "Scale from 65% to the current scale.", duration: 0.55 })
+    out.push(AnimPreset { id: "zoom_out", name: "Zoom Out", description: "Settle from 140% to the current scale.", duration: 0.55 })
+    out.push(AnimPreset { id: "pop", name: "Pop", description: "Overshoot to 115% and settle.", duration: 0.45 })
+    out.push(AnimPreset { id: "spin_in", name: "Spin In", description: "Rotate -180 deg into place.", duration: 0.7 })
+    out.push(AnimPreset { id: "whip", name: "Whip Pan", description: "Fast decelerating slide from the right.", duration: 0.4 })
+    out.push(AnimPreset { id: "float", name: "Float", description: "Gentle vertical hover loop.", duration: 1.2 })
+    out.push(AnimPreset { id: "pulse", name: "Pulse", description: "Two quick scale beats.", duration: 0.9 })
+    out.push(AnimPreset { id: "shake", name: "Shake", description: "Handheld position shake.", duration: 0.35 })
+    out.push(AnimPreset { id: "swing", name: "Swing", description: "Damped rotation swing.", duration: 0.8 })
+    out
+}
+
+pub fn anim_by_id(id: str) -> Option<AnimPreset> {
+    for a in anim_presets() {
+        if a.id == id { return .Some(a.clone()) }
+    }
+    .None
+}
+
+fn anim_start(e: Layer, p: Project) -> f32 {
+    let t = p.playhead
+    if t < e.start { e.start } else if t > e.end - 0.04 { e.end - 0.04 } else { t }
+}
+
+fn anim_end(t0: f32, dur: f32, e: Layer) -> f32 {
+    let t1 = t0 + dur
+    if t1 > e.end { e.end } else { t1 }
+}
+
+fn key_op(mut l: Layer, t: f32, v: f32, i: Interp) {
+    l.set_key(0, t, v, i)
+}
+
+fn key_x(mut l: Layer, t: f32, v: f32, i: Interp) {
+    l.set_key(1, t, v, i)
+}
+
+fn key_y(mut l: Layer, t: f32, v: f32, i: Interp) {
+    l.set_key(2, t, v, i)
+}
+
+fn key_s(mut l: Layer, t: f32, v: f32, i: Interp) {
+    l.set_key(3, t, v, i)
+}
+
+fn key_r(mut l: Layer, t: f32, v: f32, i: Interp) {
+    l.set_key(4, t, v, i)
+}
+
+/// Applies one preset to layer `layer_id`. Returns false for unknown ids, a
+/// missing/locked layer, or when the playhead is already at the layer's end.
+pub fn apply_anim(mut p: Project, layer_id: u64, preset_id: str) -> bool {
+    if p.find_layer(layer_id) is .None { return false }
+    let i = p.index_of(layer_id)
+    if p.layers[i].locked { return false }
+    let nr = AnimPreset {}
+    let known = false
+    if anim_by_id(preset_id) is .Some(a) {
+        nr = a
+        known = true
+    }
+    if !known { return false }
+    let l = p.layers[i].clone()
+    let t0 = anim_start(l, p)
+    let dur = nr.duration
+    let t1 = anim_end(t0, dur, l)
+    if t1 - t0 < 0.04 { return false }
+    let mid = (t0 + t1) * 0.5
+    let span = t1 - t0
+
+    if preset_id == "fade_in" {
+        let v1 = l.value_at(0, t1)
+        key_op(mut l, t0, 0.0, .EaseOut)
+        key_op(mut l, t1, v1, .Linear)
+    } else if preset_id == "fade_out" {
+        let v0 = l.value_at(0, t0)
+        key_op(mut l, t0, v0, .EaseIn)
+        key_op(mut l, t1, 0.0, .Linear)
+    } else if preset_id == "slide_left" {
+        let rest = l.value_at(1, t1)
+        key_x(mut l, t0, rest + ANIM_X_OFFSET, .EaseOut)
+        key_x(mut l, t1, rest, .Linear)
+    } else if preset_id == "slide_right" {
+        let rest = l.value_at(1, t1)
+        key_x(mut l, t0, rest - ANIM_X_OFFSET, .EaseOut)
+        key_x(mut l, t1, rest, .Linear)
+    } else if preset_id == "slide_up" {
+        let rest = l.value_at(2, t1)
+        key_y(mut l, t0, rest + ANIM_Y_OFFSET, .EaseOut)
+        key_y(mut l, t1, rest, .Linear)
+    } else if preset_id == "slide_down" {
+        let rest = l.value_at(2, t1)
+        key_y(mut l, t0, rest - ANIM_Y_OFFSET, .EaseOut)
+        key_y(mut l, t1, rest, .Linear)
+    } else if preset_id == "zoom_in" {
+        let rest = l.value_at(3, t1)
+        key_s(mut l, t0, rest * 0.65, .EaseOut)
+        key_s(mut l, t1, rest, .Linear)
+    } else if preset_id == "zoom_out" {
+        let rest = l.value_at(3, t1)
+        key_s(mut l, t0, rest * 1.4, .EaseOut)
+        key_s(mut l, t1, rest, .Linear)
+    } else if preset_id == "pop" {
+        let rest = l.value_at(3, t1)
+        key_s(mut l, t0, rest, .EaseOut)
+        key_s(mut l, mid, rest * 1.15, .EaseInOut)
+        key_s(mut l, t1, rest, .Linear)
+    } else if preset_id == "spin_in" {
+        let rest = l.value_at(4, t1)
+        key_r(mut l, t0, rest - 180.0, .EaseOut)
+        key_r(mut l, t1, rest, .Linear)
+    } else if preset_id == "whip" {
+        let rest = l.value_at(1, t1)
+        key_x(mut l, t0, rest + ANIM_X_OFFSET * 2.0, .EaseOut)
+        key_x(mut l, t1, rest, .Linear)
+    } else if preset_id == "float" {
+        let rest = l.value_at(2, t0)
+        key_y(mut l, t0, rest, .EaseInOut)
+        key_y(mut l, mid, rest - 14.0, .EaseInOut)
+        key_y(mut l, t1, rest, .Linear)
+    } else if preset_id == "pulse" {
+        let rest = l.value_at(3, t0)
+        let q1 = t0 + span * 0.25
+        let q2 = t0 + span * 0.5
+        let q3 = t0 + span * 0.75
+        key_s(mut l, t0, rest, .EaseInOut)
+        key_s(mut l, q1, rest * 1.12, .EaseInOut)
+        key_s(mut l, q2, rest, .EaseInOut)
+        key_s(mut l, q3, rest * 1.12, .EaseInOut)
+        key_s(mut l, t1, rest, .Linear)
+    } else if preset_id == "shake" {
+        let rx = l.value_at(1, t0)
+        let ry = l.value_at(2, t0)
+        key_x(mut l, t0, rx, .Linear)
+        key_x(mut l, t0 + span * 0.25, rx + 18.0, .Linear)
+        key_x(mut l, t0 + span * 0.5, rx - 14.0, .Linear)
+        key_x(mut l, t0 + span * 0.75, rx + 8.0, .Linear)
+        key_x(mut l, t1, rx, .Linear)
+        key_y(mut l, t0, ry, .Linear)
+        key_y(mut l, t0 + span * 0.35, ry - 11.0, .Linear)
+        key_y(mut l, t0 + span * 0.7, ry + 9.0, .Linear)
+        key_y(mut l, t1, ry, .Linear)
+    } else if preset_id == "swing" {
+        let rest = l.value_at(4, t0)
+        key_r(mut l, t0, rest - 10.0, .EaseOut)
+        key_r(mut l, mid, rest + 8.0, .EaseInOut)
+        key_r(mut l, t1, rest, .Linear)
+    } else {
+        return false
+    }
+    p.layers[i] = l
+    true
+}

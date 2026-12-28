@@ -139,3 +139,52 @@ test "model: key toggling and frame stepping" {
     p.set_playhead(1.0 + 1.0 / 30.0)
     assert p.timecode() == "00:01:01"
 }
+
+test "model: project customisation setters clamp and keep layers valid" {
+    let p = Project.demo()
+    p.set_playhead(9.5)
+    p.set_resolution(99999, 10)
+    assert p.width == 7680 && p.height == 16
+    p.set_resolution(1080, 1920)
+    assert p.width == 1080 && p.height == 1920
+    p.set_fps(0.0)
+    assert p.fps == 1.0
+    p.set_fps(60.0)
+    assert p.fps == 60.0 && p.total_frames() == 600
+    p.set_duration(6.0)
+    assert p.duration == 6.0
+    assert p.playhead == 6.0
+    for l in p.layers {
+        assert l.start >= 0.0
+        assert l.end <= 6.0
+        assert l.end >= l.start + MIN_LEN
+    }
+    p.set_duration(0.1)
+    assert p.duration == 1.0
+    p.set_duration(9999.0)
+    assert p.duration == 600.0
+}
+
+test "model: easing cycle and typed key toggling" {
+    let p = Project.new()
+    let id = p.add_layer("Layer", .Video)
+    assert p.cycle_ease_at(id, 0, 0.0) == true
+    let tr = p.layers[0].opacity
+    assert tr.keys[0].interp is .EaseIn
+    assert p.cycle_ease_at(id, 0, 0.0) == true
+    assert p.layers[0].opacity.keys[0].interp is .EaseOut
+    p.cycle_ease_at(id, 0, 0.0)
+    assert p.layers[0].opacity.keys[0].interp is .EaseInOut
+    p.cycle_ease_at(id, 0, 0.0)
+    assert p.layers[0].opacity.keys[0].interp is .Hold
+    p.cycle_ease_at(id, 0, 0.0)
+    assert p.layers[0].opacity.keys[0].interp is .Linear
+    assert p.cycle_ease_at(id, 0, 5.0) == false
+    assert p.cycle_ease_at(999, 0, 0.0) == false
+    // Typed key toggling uses the requested easing and removes on the second call.
+    assert p.toggle_key_with(id, 2, 2.0, .EaseOut) == true
+    assert p.layers[0].pos_y.keys[p.layers[0].pos_y.index_near(2.0) ?? 0].interp is .EaseOut
+    assert p.toggle_key_with(id, 2, 2.0, .EaseOut) == false
+    assert p.layers[0].pos_y.index_near(2.0) is .None
+    assert p.toggle_key_with(999, 2, 2.0, .EaseOut) == false
+}

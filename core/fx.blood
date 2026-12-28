@@ -1,0 +1,277 @@
+/// Colour grading and per-layer effect stack.
+///
+/// Every function here is real pixel math: an RGB value goes through the layer
+/// stack (brightness, contrast, saturation, glow), then the project grade
+/// (exposure, contrast, saturation, temperature, tint), then the look preset,
+/// then vignette and film grain. The UI previews and tests use these same
+/// functions, so what the panel reports is what an encoder would receive.
+namespace core
+
+@derive(Copy)
+pub struct Rgb {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+}
+
+pub fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+pub fn clamp_signed(x: f32) -> f32 {
+    if x != x { return 0.0 }
+    if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+pub fn luma(c: Rgb) -> f32 {
+    c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+}
+
+pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let u = clamp01(t)
+    Rgb { r: a.r + (b.r - a.r) * u, g: a.g + (b.g - a.g) * u, b: a.b + (b.b - a.b) * u }
+}
+
+/// Packs an RGB triple into 0xRRGGBB for the UI (each channel clamped to 0..1).
+pub fn rgb_u32(c: Rgb) -> u32 {
+    let r = (clamp01(c.r) * 255.0).round().to_u64()
+    let g = (clamp01(c.g) * 255.0).round().to_u64()
+    let b = (clamp01(c.b) * 255.0).round().to_u64()
+    ((r << 16) | (g << 8) | b).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Per-layer effect stack
+// ---------------------------------------------------------------------------
+
+pub const FX_NEUTRAL_BRIGHTNESS: f32 = 0.0
+pub const FX_NEUTRAL_CONTRAST: f32 = 0.0
+pub const FX_NEUTRAL_SATURATION: f32 = 0.0
+pub const FX_BLUR_MAX: f32 = 50.0
+
+pub fn apply_brightness(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp_signed(amount)
+    Rgb { r: clamp01(c.r + a), g: clamp01(c.g + a), b: clamp01(c.b + a) }
+}
+
+/// Contrast pivots around mid grey. -1 collapses to grey, +1 doubles separation.
+pub fn apply_contrast(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp_signed(amount)
+    let f = 1.0 + a
+    Rgb {
+        r: clamp01((c.r - 0.5) * f + 0.5)
+        g: clamp01((c.g - 0.5) * f + 0.5)
+        b: clamp01((c.b - 0.5) * f + 0.5)
+    }
+}
+
+/// Saturation: -1 is greyscale, 0 neutral, +1 doubles distance from luma.
+pub fn apply_saturation(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp_signed(amount)
+    let y = luma(c)
+    let f = 1.0 + a
+    Rgb {
+        r: clamp01(y + (c.r - y) * f)
+        g: clamp01(y + (c.g - y) * f)
+        b: clamp01(y + (c.b - y) * f)
+    }
+}
+
+/// Glow blooms the bright part of a pixel back into the frame.
+pub fn apply_glow(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp01(amount)
+    let boost = (luma(c) - 0.45) * a
+    if boost <= 0.0 { return c }
+    Rgb {
+        r: clamp01(c.r + boost * 0.85)
+        g: clamp01(c.g + boost * 0.75)
+        b: clamp01(c.b + boost * 0.95)
+    }
+}
+
+pub fn layer_effect_count(l: Layer) -> u64 {
+    let n: u64 = 0
+    if l.fx_brightness != 0.0 { n += 1 }
+    if l.fx_contrast != 0.0 { n += 1 }
+    if l.fx_saturation != 0.0 { n += 1 }
+    if l.fx_blur_px > 0.01 { n += 1 }
+    if l.fx_glow > 0.01 { n += 1 }
+    n
+}
+
+fn apply_layer_color(l: Layer, c: Rgb) -> Rgb {
+    let a = apply_brightness(c, l.fx_brightness)
+    let b = apply_contrast(a, l.fx_contrast)
+    let d = apply_saturation(b, l.fx_saturation)
+    apply_glow(d, l.fx_glow)
+}
+
+/// Box blur offsets for the layer's blur radius (empty when blur is off).
+pub fn layer_blur_radius(l: Layer) -> u32 {
+    let v = clamp_f32(l.fx_blur_px, 0.0, FX_BLUR_MAX)
+    if v <= 0.01 { 0 } else { v.round().to_u32() }
+}
+
+/// One-dimensional box kernel with radius `r`: [1/(2r+1)] repeated 2r+1 times.
+pub fn blur_kernel(radius: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if radius == 0 { out.push(1.0); return out }
+    let n = radius * 2 + 1
+    let w = 1.0 / n.to_f32()
+    for _ in 0..n { out.push(w) }
+    out
+}
+
+/// Applies the selected pixel math with the layer effect stack only.
+pub fn apply_layer_fx(l: Layer, c: Rgb) -> Rgb {
+    apply_layer_color(l, c)
+}
+
+// ---------------------------------------------------------------------------
+// Project grade + looks
+// ---------------------------------------------------------------------------
+
+pub const GRADE_LOOKS: [str; 8] = ["none", "mono", "noir", "teal_orange", "warm", "cool", "fade", "cyber"]
+
+pub fn normalize_look(raw: str) -> str {
+    for id in GRADE_LOOKS {
+        if raw.trim() == id { return id.clone() }
+    }
+    "none"
+}
+
+pub fn look_label(id: str) -> str {
+    let k = normalize_look(id)
+    if k == "mono" { "Mono" }
+    else if k == "noir" { "Noir" }
+    else if k == "teal_orange" { "Teal & Orange" }
+    else if k == "warm" { "Warm" }
+    else if k == "cool" { "Cool" }
+    else if k == "fade" { "Fade" }
+    else if k == "cyber" { "Cyber" }
+    else { "None" }
+}
+
+/// Exposure in stops: 2^ev.
+pub fn exposure_gain(ev: f32) -> f32 {
+    let e = clamp_f32(ev, -2.0, 2.0)
+    std.f64.pow(2.0, e.to_f64()).to_f32()
+}
+
+pub fn apply_exposure(c: Rgb, ev: f32) -> Rgb {
+    let g = exposure_gain(ev)
+    Rgb { r: clamp01(c.r * g), g: clamp01(c.g * g), b: clamp01(c.b * g) }
+}
+
+pub fn apply_temperature(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp_signed(amount)
+    Rgb { r: clamp01(c.r + a * 0.16), g: clamp01(c.g + a * 0.03), b: clamp01(c.b - a * 0.16) }
+}
+
+/// Green/magenta axis: positive shifts towards magenta, negative towards green.
+pub fn apply_tint(c: Rgb, amount: f32) -> Rgb {
+    let a = clamp_signed(amount)
+    Rgb { r: clamp01(c.r + a * 0.08), g: clamp01(c.g - a * 0.12), b: clamp01(c.b + a * 0.08) }
+}
+
+pub fn apply_look(c: Rgb, id: str) -> Rgb {
+    let k = normalize_look(id)
+    if k == "mono" {
+        let y = luma(c)
+        return Rgb { r: y, g: y, b: y }
+    }
+    if k == "noir" {
+        let y = luma(c)
+        let z = clamp01((y - 0.5) * 1.45 + 0.5)
+        return Rgb { r: z, g: z, b: z }
+    }
+    if k == "teal_orange" {
+        let y = luma(c)
+        if y < 0.5 {
+            return mix_rgb(c, Rgb { r: c.r * 0.72, g: c.g * 0.98, b: clamp01(c.b + 0.16) }, (0.5 - y) * 1.6)
+        }
+        return mix_rgb(c, Rgb { r: clamp01(c.r + 0.12), g: c.g * 0.98, b: c.b * 0.78 }, (y - 0.5) * 1.6)
+    }
+    if k == "warm" {
+        return Rgb { r: clamp01(c.r * 1.09 + 0.02), g: clamp01(c.g * 1.02), b: clamp01(c.b * 0.88) }
+    }
+    if k == "cool" {
+        return Rgb { r: clamp01(c.r * 0.90), g: clamp01(c.g * 1.02), b: clamp01(c.b * 1.10 + 0.02) }
+    }
+    if k == "fade" {
+        let d = apply_saturation(c, -0.35)
+        return Rgb { r: 0.10 + d.r * 0.82, g: 0.10 + d.g * 0.82, b: 0.13 + d.b * 0.82 }
+    }
+    if k == "cyber" {
+        let s = apply_saturation(c, 0.35)
+        return Rgb {
+            r: clamp01(s.r * 1.10 + 0.02)
+            g: clamp01(s.g * 0.90 + 0.02)
+            b: clamp01(s.b * 1.18 + 0.06)
+        }
+    }
+    c
+}
+
+/// Project grade without the spatial passes (look is applied after the controls).
+pub fn grade_rgb(p: Project, c: Rgb) -> Rgb {
+    let a = apply_exposure(c, p.exposure)
+    let b = apply_contrast(a, p.contrast)
+    let d = apply_saturation(b, p.saturation)
+    let e = apply_temperature(d, p.temperature)
+    let f = apply_tint(e, p.tint)
+    apply_look(f, p.look)
+}
+
+/// Vignette multiplier at normalized frame coordinates (0..1 across each axis).
+pub fn vignette_factor(u: f32, v: f32, amount: f32) -> f32 {
+    let a = clamp01(amount)
+    if a <= 0.0 { return 1.0 }
+    let dx = u - 0.5
+    let dy = v - 0.5
+    let t = clamp01((dx * dx + dy * dy) * 2.0)
+    let smooth = t * t * (3.0 - 2.0 * t)
+    1.0 - a * smooth
+}
+
+/// Deterministic film grain in -1..1 for a pixel and frame index.
+pub fn grain_at(x: u32, y: u32, frame: u64) -> f32 {
+    let seed = x.to_f64() * 12.9898 + y.to_f64() * 78.233 + frame.to_f64() * 37.719
+    let h = std.f64.sin(seed) * 43758.5453
+    let f = h - std.f64.floor(h)
+    (f * 2.0 - 1.0).to_f32()
+}
+
+/// Full per-pixel pipeline: layer stack -> project grade -> vignette -> grain.
+pub fn render_pixel(p: Project, l: Layer, c: Rgb, u: f32, v: f32, frame: u64) -> Rgb {
+    let a = grade_rgb(p, apply_layer_color(l, c))
+    let vig = vignette_factor(u, v, p.vignette)
+    let g = grain_at((clamp01(u) * 1000.0).to_u32(), (clamp01(v) * 1000.0).to_u32(), frame) * clamp01(p.grain) * 0.12
+    Rgb { r: clamp01(a.r * vig + g), g: clamp01(a.g * vig + g), b: clamp01(a.b * vig + g) }
+}
+
+/// Mid-grey swatch transformed by the current grade, for the FX panel preview.
+pub fn grade_preview_u32(p: Project) -> u32 {
+    let base = Rgb { r: 0.42, g: 0.46, b: 0.58 }
+    let c = grade_rgb(p, base)
+    rgb_u32(c)
+}
+
+/// Counts non-neutral project grade parameters (look counts as one).
+pub fn grade_active_count(p: Project) -> u64 {
+    let n: u64 = 0
+    if p.look != "none" { n += 1 }
+    if p.exposure != 0.0 { n += 1 }
+    if p.contrast != 0.0 { n += 1 }
+    if p.saturation != 0.0 { n += 1 }
+    if p.temperature != 0.0 { n += 1 }
+    if p.tint != 0.0 { n += 1 }
+    if p.vignette > 0.0 { n += 1 }
+    if p.grain > 0.0 { n += 1 }
+    n
+}
+
+/// Total active effects across the project (grade controls + layer stacks).
+pub fn project_effect_count(p: Project) -> u64 {
+    let n = grade_active_count(p)
+    for l in p.layers { n += layer_effect_count(l) }
+    n
+}

@@ -11,7 +11,7 @@ test "export: sha256 matches the standard test vectors" {
 
 test "export: presets cover common targets" {
     let all = export_presets()
-    assert all.len() == 5
+    assert all.len() == 7
     assert all[0].label == "720p @ 30 fps"
     assert preset_by_id("1080p30").width == 1920
     assert preset_by_id("4k30").height == 2160
@@ -19,6 +19,8 @@ test "export: presets cover common targets" {
     assert preset_by_id("square").height == 1080
     assert preset_by_id("unknown").id == "1080p30"
     assert all[2].fps == 60.0
+    assert all[5].id == "vertical" && all[5].height == 1920
+    assert all[6].id == "4k60" && all[6].fps == 60.0
 }
 
 test "export: content key is stable and ignores playhead and selection" {

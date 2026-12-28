@@ -43,6 +43,42 @@ pub fn builtin_scripts() -> Vec<ScriptInfo> {
         icon: "gradient", short_name: "Fade Out"
     }
     out.push(c)
+    let d = ScriptInfo {
+        id: "fade_in", file_name: "fade_in.js", name: "Fade In", author: "Tsuki", version: "1.0"
+        description: "Fade the selected layer in over half a second.", file_path: "builtin://fade_in.js"
+        icon: "gradient", short_name: "Fade In"
+    }
+    out.push(d)
+    let e = ScriptInfo {
+        id: "zoom_out", file_name: "zoom_out.js", name: "Zoom Out", author: "Tsuki", version: "1.0"
+        description: "Settle the layer from 135% scale to 100%.", file_path: "builtin://zoom_out.js"
+        icon: "zoom_out_map", short_name: "Zoom Out"
+    }
+    out.push(e)
+    let f = ScriptInfo {
+        id: "slide_in", file_name: "slide_in.js", name: "Slide In", author: "Tsuki", version: "1.0"
+        description: "Slide the layer in from the left.", file_path: "builtin://slide_in.js"
+        icon: "trending_flat", short_name: "Slide In"
+    }
+    out.push(f)
+    let g = ScriptInfo {
+        id: "spin", file_name: "spin.js", name: "Spin", author: "Tsuki", version: "1.0"
+        description: "One full clockwise rotation over a second.", file_path: "builtin://spin.js"
+        icon: "rotate_right", short_name: "Spin"
+    }
+    out.push(g)
+    let h = ScriptInfo {
+        id: "pulse", file_name: "pulse.js", name: "Pulse", author: "Tsuki", version: "1.0"
+        description: "A quick 112% scale beat at the playhead.", file_path: "builtin://pulse.js"
+        icon: "graphic_eq", short_name: "Pulse"
+    }
+    out.push(h)
+    let j = ScriptInfo {
+        id: "ramp", file_name: "ramp.js", name: "Ramp", author: "Tsuki", version: "1.0"
+        description: "Loop-driven keyframe ramp: five keys that scale and drift the layer.", file_path: "builtin://ramp.js"
+        icon: "timeline", short_name: "Ramp"
+    }
+    out.push(j)
     out
 }
 
@@ -206,6 +242,37 @@ pub fn builtin_ops(id: str) -> Vec<ScriptOp> {
         out.push(op_set_key(0, 0.0, 1.0))
         out.push(op_set_key(0, 1.0, 0.0))
         out.push(op_log("Fade Out applied"))
+    } else if id == "fade_in" {
+        out.push(op_set_key(0, 0.0, 0.0))
+        out.push(op_set_key(0, 0.5, 1.0))
+        out.push(op_log("Fade In applied"))
+    } else if id == "zoom_out" {
+        out.push(op_set_key(3, 0.0, 1.35))
+        out.push(op_set_key(3, 0.8, 1.0))
+        out.push(op_log("Zoom Out applied"))
+    } else if id == "slide_in" {
+        out.push(op_set_key(1, 0.0, -180.0))
+        out.push(op_set_key(1, 0.5, 0.0))
+        out.push(op_log("Slide In applied"))
+    } else if id == "spin" {
+        out.push(op_set_key(4, 0.0, 0.0))
+        out.push(op_set_key(4, 0.6, 180.0))
+        out.push(op_set_key(4, 1.0, 360.0))
+        out.push(op_log("Spin applied"))
+    } else if id == "pulse" {
+        out.push(op_set_key(3, 0.0, 1.0))
+        out.push(op_set_key(3, 0.25, 1.12))
+        out.push(op_set_key(3, 0.5, 1.0))
+        out.push(op_log("Pulse applied"))
+    } else if id == "ramp" {
+        let i: u64 = 0
+        while i < 5 {
+            let t = i.to_f32() * 0.4
+            out.push(op_set_key(3, t, 1.0 + i.to_f32() * 0.04))
+            out.push(op_set_key(1, t, i.to_f32() * 14.0))
+            i += 1
+        }
+        out.push(op_log("Ramp applied"))
     } else {
         out.push(op_log("Unknown script"))
     }
@@ -296,6 +363,18 @@ pub fn builtin_source(id: str) -> str {
         "// Shake: handheld keyframes on position\nsetKey(1, 0.0, 0.0);\nsetKey(1, 0.1, 18.0);\nsetKey(1, 0.2, -14.0);\nsetKey(1, 0.3, 0.0);\nsetKey(2, 0.0, 0.0);\nsetKey(2, 0.15, -9.0);\nsetKey(2, 0.3, 0.0);\nlog(\"Shake applied\");\n"
     } else if id == "fade_out" {
         "// Fade Out: opacity 1 to 0 over one second\nsetKey(0, 0.0, 1.0);\nsetKey(0, 1.0, 0.0);\nlog(\"Fade Out applied\");\n"
+    } else if id == "fade_in" {
+        "// Fade In: opacity 0 to 1 over half a second\nsetKey(0, 0.0, 0.0);\nsetKey(0, 0.5, 1.0);\nlog(\"Fade In applied\");\n"
+    } else if id == "zoom_out" {
+        "// Zoom Out: settle from 135% to 100%\nsetKey(3, 0.0, 1.35);\nsetKey(3, 0.8, 1.0);\nlog(\"Zoom Out applied\");\n"
+    } else if id == "slide_in" {
+        "// Slide In: from 180 px left to rest\nsetKey(1, 0.0, -180.0);\nsetKey(1, 0.5, 0.0);\nlog(\"Slide In applied\");\n"
+    } else if id == "spin" {
+        "// Spin: full clockwise rotation\nsetKey(4, 0.0, 0.0);\nsetKey(4, 0.6, 180.0);\nsetKey(4, 1.0, 360.0);\nlog(\"Spin applied\");\n"
+    } else if id == "pulse" {
+        "// Pulse: quick scale beat\nsetKey(3, 0.0, 1.0);\nsetKey(3, 0.25, 1.12);\nsetKey(3, 0.5, 1.0);\nlog(\"Pulse applied\");\n"
+    } else if id == "ramp" {
+        "// Ramp: loop-driven keys combining scale and drift\nlet i = 0;\nwhile (i < 5) {\n  let t = i * 0.4;\n  setKey(3, t, 1.0 + i * 0.04);\n  setKey(1, t, i * 14.0);\n  i += 1;\n}\nlog(\"Ramp applied\");\n"
     } else {
         "log(\"Unknown script\");\n"
     }

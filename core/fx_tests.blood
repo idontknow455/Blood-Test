@@ -1,0 +1,107 @@
+namespace core
+
+test "fx: exposure, temperature, tint and look presets follow real colour math" {
+    assert exposure_gain(0.0) == 1.0
+    assert exposure_gain(1.0) > 1.999 && exposure_gain(1.0) < 2.001
+    assert exposure_gain(-1.0) > 0.499 && exposure_gain(-1.0) < 0.501
+    assert exposure_gain(9.0) > 3.999 && exposure_gain(9.0) < 4.001
+    let mid = rgb(0.4, 0.5, 0.6)
+    let bright = apply_exposure(mid, 1.0)
+    assert bright.r > 0.79 && bright.r < 0.81
+    assert apply_brightness(mid, 0.2).r > 0.599 && apply_brightness(mid, 0.2).r < 0.601
+    assert apply_brightness(mid, -5.0).r == 0.0
+    let grey = apply_contrast(rgb(0.75, 0.25, 0.5), 0.0)
+    assert grey.r == 0.75
+    let hi = apply_contrast(rgb(0.75, 0.25, 0.5), 0.5)
+    assert hi.r > 0.85 && hi.g < 0.15
+    let desat = apply_saturation(rgb(0.2, 0.5, 0.8), -1.0)
+    assert desat.r == desat.g && desat.g == desat.b
+    let warm = apply_temperature(mid, 1.0)
+    assert warm.r > mid.r && warm.b < mid.b
+    let cool = apply_temperature(mid, -1.0)
+    assert cool.r < mid.r && cool.b > mid.b
+    let mag = apply_tint(mid, 1.0)
+    assert mag.r > mid.r && mag.g < mid.g
+    let glow = apply_glow(rgb(0.9, 0.9, 0.9), 1.0)
+    assert glow.r > 0.9
+    assert apply_glow(rgb(0.1, 0.1, 0.1), 1.0).r == 0.1
+    assert clamp_signed(-4.0) == -1.0
+    assert clamp_signed(9.0) == 1.0
+    assert rgb_u32(rgb(1.0, 0.0, 0.5)) == 0xFF0080
+}
+
+test "fx: look presets transform pixels and normalise unknown ids" {
+    assert normalize_look("bogus") == "none"
+    assert normalize_look(" mono ") == "mono"
+    assert look_label("teal_orange") == "Teal & Orange"
+    assert look_label("nope") == "None"
+    let c = rgb(0.7, 0.4, 0.2)
+    let mono = apply_look(c, "mono")
+    assert mono.r == mono.g && mono.g == mono.b
+    let noir = apply_look(rgb(0.7, 0.7, 0.7), "noir")
+    assert noir.r > 0.75
+    let w = apply_look(c, "warm")
+    assert w.r > c.r && w.b < c.b
+    let cool = apply_look(c, "cool")
+    assert cool.r < c.r && cool.b > c.b
+    let fade = apply_look(c, "fade")
+    assert fade.r > c.r * 0.5 && fade.b > c.b
+    let cyber = apply_look(c, "cyber")
+    assert cyber.r > c.r
+    let teal = apply_look(c, "teal_orange")
+    assert teal.b > c.b
+    let orange = apply_look(rgb(0.9, 0.8, 0.7), "teal_orange")
+    assert orange.r > 0.9
+    assert apply_look(c, "none").r == c.r
+}
+
+test "fx: layer stack, blur kernel and full render pipeline" {
+    let l = Layer.new(1, "Clip", .Video)
+    assert layer_effect_count(l) == 0
+    assert layer_blur_radius(l) == 0
+    assert blur_kernel(0).len() == 1
+    assert blur_kernel(2).len() == 5
+    let kern = blur_kernel(2)
+    let sum = kern[0] + kern[1] + kern[2] + kern[3] + kern[4]
+    assert sum > 0.999 && sum < 1.001
+    l.fx_brightness = 0.1
+    l.fx_contrast = 0.25
+    l.fx_saturation = 0.3
+    l.fx_blur_px = 6.0
+    l.fx_glow = 0.5
+    assert layer_effect_count(l) == 5
+    assert layer_blur_radius(l) == 6
+    let base = rgb(0.4, 0.5, 0.6)
+    let out = apply_layer_fx(l, base)
+    assert out.r != base.r
+    let p = Project.new()
+    p.exposure = 0.5
+    p.contrast = 0.2
+    p.saturation = 0.1
+    p.temperature = 0.3
+    p.tint = -0.2
+    p.look = "cyber"
+    p.vignette = 0.5
+    p.grain = 0.4
+    assert grade_active_count(p) == 8
+    assert project_effect_count(p) == 8
+    let graded = grade_rgb(p, base)
+    assert graded.b > base.b
+    assert vignette_factor(0.5, 0.5, 0.8) == 1.0
+    assert vignette_factor(0.0, 0.0, 0.8) < 1.0
+    assert vignette_factor(0.0, 0.0, 0.0) == 1.0
+    let g1 = grain_at(12, 34, 7)
+    let g2 = grain_at(12, 34, 7)
+    assert g1 == g2
+    assert g1 >= -1.0 && g1 <= 1.0
+    assert grain_at(12, 34, 8) != g1
+    let pixel = render_pixel(p, l, base, 0.1, 0.9, 42)
+    assert pixel.r >= 0.0 && pixel.r <= 1.0
+    assert pixel.g >= 0.0 && pixel.g <= 1.0
+    assert pixel.b >= 0.0 && pixel.b <= 1.0
+    let preview_a = grade_preview_u32(Project.new())
+    let p2 = Project.new()
+    p2.look = "mono"
+    let preview_b = grade_preview_u32(p2)
+    assert preview_a != preview_b
+}

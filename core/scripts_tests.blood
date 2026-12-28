@@ -2,10 +2,13 @@ namespace core
 
 test "scripts: registry metadata" {
     let all = builtin_scripts()
-    assert all.len() == 3
+    assert all.len() == 9
     assert all[0].id == "push_in"
     assert all[1].name == "Shake"
     assert all[2].file_path == "builtin://fade_out.js"
+    assert all[3].id == "fade_in"
+    assert all[4].id == "zoom_out"
+    assert all[7].id == "pulse" && all[8].id == "ramp"
     let s = script_by_id("shake") ?? ScriptInfo {}
     assert s.author == "Tsuki"
     // Built-in entries fill icon and short name; a bare literal leaves the defaults.
@@ -166,4 +169,33 @@ test "scripts: operations on an empty project do not crash" {
     assert run.applied == 1
     assert run.log[0] == "No layer selected"
     assert p.layers.len() == 0
+}
+
+test "scripts: builtin op lists match every registered script" {
+    for info in builtin_scripts() {
+        let ops = builtin_ops(info.id)
+        assert ops.len() > 0
+        assert ops[ops.len() - 1].kind == OP_LOG
+    }
+    assert builtin_ops("fade_in").len() == 3
+    assert builtin_ops("zoom_out").len() == 3
+    assert builtin_ops("slide_in").len() == 3
+    assert builtin_ops("spin").len() == 4
+    assert builtin_ops("pulse").len() == 4
+    assert builtin_ops("ramp").len() == 11
+    assert builtin_ops("nope")[0].text == "Unknown script"
+    // The op-list and source paths of Ramp produce the same keys.
+    let pa = Project.demo()
+    pa.selected = pa.layers[1].id
+    let pb = Project.demo()
+    pb.selected = pb.layers[1].id
+    let ba = RunBudget.new()
+    let bb = RunBudget.new()
+    let ra = run_script(mut pa, mut ba, builtin_ops("ramp"))
+    let rb = run_builtin(mut pb, mut bb, "ramp")
+    assert ra.ok() && rb.ok()
+    assert ra.applied == rb.applied && ra.applied == 11
+    assert pa.layers[1].scale.len() == pb.layers[1].scale.len()
+    assert pa.layers[1].pos_x.len() == pb.layers[1].pos_x.len()
+    assert ra.log[ra.log.len() - 1] == rb.log[rb.log.len() - 1]
 }

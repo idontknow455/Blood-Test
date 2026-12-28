@@ -1,0 +1,87 @@
+namespace core
+
+test "anim: preset registry covers entrance, exit and motion recipes" {
+    let all = anim_presets()
+    assert all.len() == 15
+    assert all[0].id == "fade_in"
+    assert all[1].id == "fade_out"
+    assert anim_by_id("pop") is .Some(_)
+    assert anim_by_id("missing") is .None
+    assert (anim_by_id("whip") ?? AnimPreset {}).duration == 0.4
+    for a in all {
+        assert a.name.len() > 0
+        assert a.description.len() > 0
+        assert a.duration >= 0.3
+    }
+}
+
+test "anim: fade, slide and zoom presets write real keys at the playhead" {
+    let p = Project.demo()
+    let id = p.layers[2].id
+    p.set_playhead(2.0)
+    let before_x = p.layers[2].pos_x.len()
+    assert apply_anim(mut p, id, "slide_left") == true
+    let l = p.layers[2]
+    // At 2.0 s the rest position is 0 (between keys at 0 and 4 easing in-out); start is +240 px.
+    let rest = l.value_at(1, 2.0 + 0.55)
+    assert l.value_at(1, 2.0) > rest + 200.0
+    assert l.pos_x.len() >= before_x + 2
+    // Fade in: opacity starts at 0 and reaches the sampled value at the end.
+    let before_op = p.layers[2].opacity.len()
+    p.set_playhead(2.0)
+    assert apply_anim(mut p, id, "fade_in") == true
+    let clip = p.layers[2]
+    assert clip.opacity.len() >= before_op + 2
+    assert clip.value_at(0, 2.0) == 0.0
+    assert clip.value_at(0, 2.5) > 0.9
+    // Zoom in starts at 65% of rest scale.
+    let p2 = Project.new()
+    let lid = p2.add_layer("A", .Video)
+    let rest_s = p2.layers[0].value_at(3, 0.55)
+    assert apply_anim(mut p2, lid, "zoom_in") == true
+    assert p2.layers[0].value_at(3, 0.0) < rest_s * 0.7
+    assert p2.layers[0].value_at(3, 0.55) == rest_s
+}
+
+test "anim: pop, spin, whip, float, pulse, shake and swing add their tracks" {
+    let p = Project.new()
+    let id = p.add_layer("A", .Text)
+    p.layers[0].end = 4.0
+    assert apply_anim(mut p, id, "pop") == true
+    assert p.layers[0].scale.len() == 3
+    assert p.layers[0].value_at(3, 0.225) > 1.1
+    assert apply_anim(mut p, id, "spin_in") == true
+    assert p.layers[0].rotation.len() >= 2
+    assert p.layers[0].rotation.value_at(0.0) < -100.0
+    assert apply_anim(mut p, id, "whip") == true
+    assert p.layers[0].pos_x.value_at(0.0) == 400.0
+    assert apply_anim(mut p, id, "float") == true
+    assert p.layers[0].pos_y.value_at(0.6) < 0.0
+    assert apply_anim(mut p, id, "pulse") == true
+    assert p.layers[0].scale.len() >= 5
+    assert apply_anim(mut p, id, "shake") == true
+    assert p.layers[0].pos_x.len() >= 5
+    assert p.layers[0].pos_y.len() >= 4
+    assert apply_anim(mut p, id, "swing") == true
+    assert p.layers[0].rotation.value_at(0.0) < 0.0
+    assert apply_anim(mut p, id, "unknown") == false
+}
+
+test "anim: presets respect lock, playhead end and layer bounds" {
+    let p = Project.demo()
+    let id = p.layers[2].id
+    p.set_playhead(7.99)
+    // Only 0.01 s left before the layer ends, below the minimum animation span.
+    assert apply_anim(mut p, id, "fade_out") == false
+    p.set_playhead(2.0)
+    p.toggle_lock(id)
+    assert apply_anim(mut p, id, "fade_out") == false
+    p.toggle_lock(id)
+    assert apply_anim(mut p, 9999, "fade_out") == false
+    // A preset starting at the playhead never writes keys past the layer out point.
+    assert apply_anim(mut p, id, "float") == true
+    let l = p.layers[2]
+    assert l.pos_y.value_at(2.0) == 10.0
+    // The layer still plays normally after the preset.
+    assert l.coverage(2.0) == 1.0
+}

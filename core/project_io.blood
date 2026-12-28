@@ -81,6 +81,16 @@ pub fn layer_to_json(l: Layer) -> str {
     out.push(track_json(l.scale))
     out.push(",\"rotation\":")
     out.push(track_json(l.rotation))
+    out.push(",\"fx_brightness\":")
+    out.push(num(l.fx_brightness))
+    out.push(",\"fx_contrast\":")
+    out.push(num(l.fx_contrast))
+    out.push(",\"fx_saturation\":")
+    out.push(num(l.fx_saturation))
+    out.push(",\"fx_blur\":")
+    out.push(num(l.fx_blur_px))
+    out.push(",\"fx_glow\":")
+    out.push(num(l.fx_glow))
     out.push("}")
     out
 }
@@ -102,7 +112,24 @@ pub fn project_to_json(p: Project) -> str {
     out.push(num(p.wave_speed))
     out.push(",\"motion_shutter\":")
     out.push(num(p.motion_shutter))
-    out.push(",\"motion_samples\":${p.motion_samples},\"layers\":[")
+    out.push(",\"motion_samples\":${p.motion_samples}")
+    out.push(",\"look\":\"")
+    out.push(json_escape(normalize_look(p.look)))
+    out.push("\",\"exposure\":")
+    out.push(num(p.exposure))
+    out.push(",\"grade_contrast\":")
+    out.push(num(p.contrast))
+    out.push(",\"grade_saturation\":")
+    out.push(num(p.saturation))
+    out.push(",\"temperature\":")
+    out.push(num(p.temperature))
+    out.push(",\"tint\":")
+    out.push(num(p.tint))
+    out.push(",\"vignette\":")
+    out.push(num(p.vignette))
+    out.push(",\"grain\":")
+    out.push(num(p.grain))
+    out.push(",\"layers\":[")
     for i in 0..p.layers.len() {
         if i > 0 { out.push(",") }
         out.push(layer_to_json(p.layers[i]))
@@ -180,6 +207,11 @@ priv fn parse_layer(v: view std.json.Value) -> Layer {
         shutter_deg: j_f32(v, "shutter", 0.0)
         tint: j_u64(v, "tint", layer_tint(id).to_u64()).to_u32()
         opacity: op, pos_x: px, pos_y: py, scale: sc, rotation: ro
+        fx_brightness: clamp_signed(j_f32(v, "fx_brightness", 0.0))
+        fx_contrast: clamp_signed(j_f32(v, "fx_contrast", 0.0))
+        fx_saturation: clamp_signed(j_f32(v, "fx_saturation", 0.0))
+        fx_blur_px: clamp_f32(j_f32(v, "fx_blur", 0.0), 0.0, FX_BLUR_MAX)
+        fx_glow: clamp01(j_f32(v, "fx_glow", 0.0))
     }
 }
 
@@ -203,6 +235,14 @@ pub fn project_from_json(text: str) -> Option<Project> {
         wave_speed: j_f32(root, "wave_speed", 1.0)
         motion_shutter: j_f32(root, "motion_shutter", 0.0)
         motion_samples: j_u64(root, "motion_samples", 8).to_u32()
+        look: normalize_look(j_str(root, "look", "none"))
+        exposure: clamp_f32(j_f32(root, "exposure", 0.0), -2.0, 2.0)
+        contrast: clamp_signed(j_f32(root, "grade_contrast", 0.0))
+        saturation: clamp_signed(j_f32(root, "grade_saturation", 0.0))
+        temperature: clamp_signed(j_f32(root, "temperature", 0.0))
+        tint: clamp_signed(j_f32(root, "tint", 0.0))
+        vignette: clamp01(j_f32(root, "vignette", 0.0))
+        grain: clamp01(j_f32(root, "grain", 0.0))
     }
     if p.fps < 1.0 || p.fps > 240.0 { p.fps = 30.0 }
     if p.duration < 0.1 { p.duration = 0.1 }
@@ -238,6 +278,10 @@ pub struct Settings {
     pub move_style: str = "tsuki"
     pub autosave: bool = true
     pub ruler_snapped: bool = true
+    pub compact: bool = false
+    pub accent: str = "violet"
+    pub default_easing: str = "linear"
+    pub custom_script: str = ""
 }
 
 pub fn move_style_norm(raw: str) -> str {
@@ -248,12 +292,75 @@ pub fn theme_norm(raw: str) -> str {
     if raw.trim() == "light" { "light" } else { "dark" }
 }
 
+pub fn accent_norm(raw: str) -> str {
+    let v = raw.trim()
+    if v == "pink" || v == "cyan" || v == "amber" || v == "emerald" || v == "violet" { v.clone() } else { "violet" }
+}
+
+pub fn accent_ids() -> Vec<str> {
+    ["violet", "pink", "cyan", "amber", "emerald"]
+}
+
+pub fn accent_label(id: str) -> str {
+    let k = accent_norm(id)
+    if k == "pink" { "Pink" }
+    else if k == "cyan" { "Cyan" }
+    else if k == "amber" { "Amber" }
+    else if k == "emerald" { "Emerald" }
+    else { "Violet" }
+}
+
+pub fn easing_from_name(raw: str) -> Interp {
+    let v = raw.trim()
+    if v == "hold" { .Hold }
+    else if v == "ease_in" { .EaseIn }
+    else if v == "ease_out" { .EaseOut }
+    else if v == "ease_in_out" { .EaseInOut }
+    else { .Linear }
+}
+
+pub fn easing_name(i: Interp) -> str {
+    match i {
+        .Linear => "linear"
+        .Hold => "hold"
+        .EaseIn => "ease_in"
+        .EaseOut => "ease_out"
+        .EaseInOut => "ease_in_out"
+    }
+}
+
+pub fn easing_ids() -> Vec<str> {
+    ["linear", "ease_in", "ease_out", "ease_in_out", "hold"]
+}
+
+pub fn easing_label(id: str) -> str {
+    match easing_from_name(id) {
+        .Linear => "Linear"
+        .Hold => "Hold"
+        .EaseIn => "Ease In"
+        .EaseOut => "Ease Out"
+        .EaseInOut => "Ease In Out"
+    }
+}
+
+/// Starter source shown in the script editor; users can replace and save it.
+pub fn default_custom_script() -> str {
+    "// Custom script: runs on the selected layer\nlet i = 0;\nwhile (i < 5) {\n  setKey(3, i * 0.4, 1.0 + i * 0.05);\n  i += 1;\n}\nlog(\"Custom ramp applied\");\n"
+}
+
 pub fn settings_to_json(s: Settings) -> str {
     let out = "{\"theme\":\""
-    out.push(json_escape(s.theme))
+    out.push(json_escape(theme_norm(s.theme)))
     out.push("\",\"tsuki_move_style\":\"")
     out.push(json_escape(move_style_norm(s.move_style)))
-    out.push("\",\"autosave\":${s.autosave},\"ruler_snapped\":${s.ruler_snapped}}")
+    out.push("\",\"autosave\":${s.autosave},\"ruler_snapped\":${s.ruler_snapped}")
+    out.push(",\"compact\":${s.compact},\"accent\":\"")
+    out.push(json_escape(accent_norm(s.accent)))
+    out.push("\",\"default_easing\":\"")
+    out.push(json_escape(easing_name(easing_from_name(s.default_easing))))
+    out.push("\",\"custom_script\":\"")
+    out.push(json_escape(s.custom_script))
+    out.push("\"}")
     out
 }
 
@@ -265,5 +372,9 @@ pub fn settings_from_json(text: str) -> Settings {
         move_style: move_style_norm(j_str(root, "tsuki_move_style", "tsuki"))
         autosave: j_bool(root, "autosave", true)
         ruler_snapped: j_bool(root, "ruler_snapped", true)
+        compact: j_bool(root, "compact", false)
+        accent: accent_norm(j_str(root, "accent", "violet"))
+        default_easing: easing_name(easing_from_name(j_str(root, "default_easing", "linear")))
+        custom_script: j_str(root, "custom_script", default_custom_script())
     }
 }

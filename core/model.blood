@@ -224,6 +224,12 @@ pub struct Layer {
     pub pos_y: Track
     pub scale: Track
     pub rotation: Track
+    // Per-layer effect stack (neutral defaults; evaluated by core/fx.blood).
+    pub fx_brightness: f32 = 0.0
+    pub fx_contrast: f32 = 0.0
+    pub fx_saturation: f32 = 0.0
+    pub fx_blur_px: f32 = 0.0
+    pub fx_glow: f32 = 0.0
 }
 
 pub fn Layer.new(id: u64, move name: str, kind: LayerKind) -> Layer {
@@ -375,6 +381,15 @@ pub struct Project {
     pub wave_speed: f32 = 1.0
     pub motion_shutter: f32 = 0.0
     pub motion_samples: u32 = 8
+    // Project-wide colour grade (neutral defaults; evaluated by core/fx.blood).
+    pub look: str = "none"
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub temperature: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub vignette: f32 = 0.0
+    pub grain: f32 = 0.0
     pub version: u32 = 2
 }
 
@@ -427,6 +442,13 @@ pub fn Project.find_layer(p: Project, id: u64) -> Option<u64> {
 
 pub fn Project.index(p: Project) -> u64 {
     match p.find_layer(p.selected) {
+        .Some(i) => i
+        .None => 0
+    }
+}
+
+pub fn Project.index_of(p: Project, id: u64) -> u64 {
+    match p.find_layer(id) {
         .Some(i) => i
         .None => 0
     }
@@ -559,6 +581,67 @@ pub fn Project.set_bounds(mut p: Project, id: u64, start: f32, end: f32) {
 pub fn Project.toggle_key(mut p: Project, id: u64, prop: u32, t: f32) -> bool {
     if p.find_layer(id) is .Some(i) { return p.layers[i].toggle_key(prop, t) }
     false
+}
+
+/// Adds a keyframe carrying the sampled value with a chosen easing, or removes it if present.
+pub fn Project.toggle_key_with(mut p: Project, id: u64, prop: u32, t: f32, interp: Interp) -> bool {
+    if p.find_layer(id) is .Some(i) {
+        if p.layers[i].track(prop).index_near(t) is .Some(k) {
+            let _ = p.layers[i].remove_key(prop, k)
+            return false
+        }
+        let v = p.layers[i].value_at(prop, t)
+        p.layers[i].set_key(prop, t, v, interp)
+        return true
+    }
+    false
+}
+
+/// Cycles the easing of the key at `t` on `prop`: Linear -> Ease In -> Ease Out -> Ease In Out -> Hold.
+pub fn Project.cycle_ease_at(mut p: Project, id: u64, prop: u32, t: f32) -> bool {
+    if p.find_layer(id) is .Some(i) {
+        let tr = p.layers[i].track(prop)
+        if tr.index_near(t) is .Some(k) {
+            let next = tr.keys[k].interp.next()
+            let v = tr.keys[k].v
+            p.layers[i].set_key(prop, t, v, next)
+            return true
+        }
+    }
+    false
+}
+
+/// Clamps timeline duration, keeping the playhead and every layer inside the new range.
+pub fn Project.set_duration(mut p: Project, seconds: f32) -> f32 {
+    let d = if seconds < 1.0 { 1.0 } else if seconds > 600.0 { 600.0 } else { seconds }
+    p.duration = d
+    p.set_playhead(p.playhead)
+    let n = p.layers.len()
+    let i: u64 = 0
+    while i < n {
+        if p.layers[i].end > d { p.layers[i].end = d }
+        if p.layers[i].start > d - MIN_LEN {
+            if d - MIN_LEN < 0.0 { p.layers[i].start = 0.0 } else { p.layers[i].start = d - MIN_LEN }
+        }
+        if p.layers[i].end < p.layers[i].start + MIN_LEN { p.layers[i].end = p.layers[i].start + MIN_LEN }
+        if p.layers[i].end > d { p.layers[i].end = d }
+        i += 1
+    }
+    d
+}
+
+/// Sets project frame rate (1..240) so keyframe/timecode math and the render plan agree.
+pub fn Project.set_fps(mut p: Project, fps: f32) -> f32 {
+    let f = if fps < 1.0 { 1.0 } else if fps > 240.0 { 240.0 } else { fps }
+    p.fps = f
+    p.set_playhead(p.playhead)
+    f
+}
+
+/// Sets project frame size (16..7680) used by previews, scripts and the render plan.
+pub fn Project.set_resolution(mut p: Project, width: u32, height: u32) {
+    p.width = if width < 16 { 16 } else if width > 7680 { 7680 } else { width }
+    p.height = if height < 16 { 16 } else if height > 7680 { 7680 } else { height }
 }
 
 pub fn Project.set_key(mut p: Project, id: u64, prop: u32, t: f32, v: f32, interp: Interp) -> bool {

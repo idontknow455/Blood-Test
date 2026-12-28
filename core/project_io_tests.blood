@@ -63,3 +63,63 @@ test "io: settings use the tsuki_settings keys" {
     assert bad.theme == "dark"
     assert bad.move_style == "tsuki"
 }
+
+test "io: colour grade, layer fx and extended settings round trip" {
+    let p = Project.demo()
+    p.look = "cyber"
+    p.exposure = 0.75
+    p.contrast = -0.2
+    p.saturation = 0.4
+    p.temperature = 0.3
+    p.tint = -0.1
+    p.vignette = 0.6
+    p.grain = 0.25
+    p.layers[0].fx_brightness = 0.2
+    p.layers[0].fx_contrast = -0.15
+    p.layers[0].fx_saturation = 0.35
+    p.layers[0].fx_blur_px = 12.0
+    p.layers[0].fx_glow = 0.4
+    let text = project_to_json(p)
+    let back = project_from_json(text) ?? Project.new()
+    assert back.look == "cyber"
+    assert back.exposure == 0.75
+    assert back.contrast == -0.2
+    assert back.saturation == 0.4
+    assert back.temperature == 0.3
+    assert back.tint == -0.1
+    assert back.vignette == 0.6
+    assert back.grain == 0.25
+    assert back.layers[0].fx_brightness == 0.2
+    assert back.layers[0].fx_contrast == -0.15
+    assert back.layers[0].fx_saturation == 0.35
+    assert back.layers[0].fx_blur_px == 12.0
+    assert back.layers[0].fx_glow == 0.4
+    // Legacy files without the new keys still load with neutral defaults.
+    let old = project_from_json("{\"version\":2,\"name\":\"Old\",\"layers\":[{\"id\":1,\"name\":\"A\",\"kind\":0}]}") ?? Project.new()
+    assert old.look == "none"
+    assert old.exposure == 0.0
+    assert old.layers[0].fx_blur_px == 0.0
+    // Out-of-range values are clamped on load.
+    let wild = project_from_json("{\"version\":2,\"exposure\":99,\"vignette\":-3,\"look\":\"bogus\",\"layers\":[{\"id\":1,\"fx_blur\":999,\"fx_glow\":9}]}") ?? Project.new()
+    assert wild.exposure == 2.0 && wild.vignette == 0.0 && wild.look == "none"
+    assert wild.layers[0].fx_blur_px == FX_BLUR_MAX && wild.layers[0].fx_glow == 1.0
+    // Extended settings survive JSON escaping, including multi-line script source.
+    let s = Settings {
+        theme: "light", move_style: "transform", autosave: false, ruler_snapped: false
+        compact: true, accent: "cyan", default_easing: "ease_in_out"
+        custom_script: "log(\"hi\");\nlet x = 1;\n"
+    }
+    let stext = settings_to_json(s)
+    let sb = settings_from_json(stext)
+    assert sb.compact == true && sb.accent == "cyan"
+    assert sb.default_easing == "ease_in_out"
+    assert sb.ruler_snapped == false
+    assert sb.custom_script == "log(\"hi\");\nlet x = 1;\n"
+    assert accent_label("pink") == "Pink"
+    assert accent_norm("weird") == "violet"
+    assert easing_label("ease_out") == "Ease Out"
+    assert easing_from_name("hold") is .Hold
+    let empty = settings_from_json("{}")
+    assert empty.accent == "violet"
+    assert empty.custom_script.len() > 0
+}
