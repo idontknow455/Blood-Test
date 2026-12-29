@@ -98,6 +98,10 @@ pub struct State {
     wave_expanded: bool = false
     loading_project: bool = false
     export_preset: str = "1080p30"
+    exporting: bool = false
+    export_args: str = ""
+    export_status: str = "Ready to encode H.264 MP4 with Android MediaCodec"
+    export_path: str = ""
     script_log: Vec<str> = []
     script_status: str = "Pick a script to run on the selected layer"
     notice: str = "Welcome to Tsuki"
@@ -164,6 +168,8 @@ pub enum Msg {
     ResetLayerFx
     // Export
     PickPreset(str)
+    StartExport
+    ExportDone(bool, u32, str)
     // Scripts
     RunScript(str)
     SetCustomScript(str)
@@ -638,8 +644,35 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: bone.Cmds<Msg>) {
         }
 
         .PickPreset(id) => {
-            s.export_preset = move id
-            s.touch()
+            if !s.exporting {
+                s.export_preset = move id
+                s.touch()
+            }
+        }
+
+        .StartExport => {
+            if !s.exporting {
+                let preset = s.export_preset.clone()
+                s.export_args = "${preset}\n${core.project_to_json(s.project)}"
+                s.exporting = true
+                s.export_path = ""
+                s.export_status = "Encoding MP4 with Android MediaCodec..."
+                s.notice = "Export started"
+            }
+        }
+
+        .ExportDone(ok, status, body) => {
+            s.exporting = false
+            s.export_args = ""
+            if ok && status >= 200 && status < 300 {
+                s.export_status = body.clone()
+                s.export_path = body
+                s.notice = "MP4 export finished"
+            } else {
+                let why = if body.trim().len() > 0 { body.clone() } else { "status ${status}" }
+                s.export_status = "Export failed: ${why}"
+                s.notice = "Export failed"
+            }
         }
 
         .RunScript(id) => {
@@ -947,6 +980,10 @@ pub fn draw(s: State, mut v: bone.View<Msg>) {
     }
     if s.loading_settings {
         v.call("load_settings", "storage", "get", "[\"tsuki_settings\"]") { move r => .SettingsLoaded(r.body.clone()) }
+    }
+    if s.exporting {
+        let job_args = s.export_args.clone()
+        v.call("export_video", "media", "export", job_args) { move r => .ExportDone(r.ok, r.status, r.body.clone()) }
     }
     let titles = ["Editor", "Effects", "Export", "Scripts", "Settings"]
     let ti = if s.tab > 4 { 0 } else { s.tab }
@@ -1346,6 +1383,20 @@ fn effects_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             }
         })
 
+        v.col("upstream_catalog", card_style(lk), { mut v =>
+            v.row("head", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                v.text("title", "Upstream Effects", title_style(lk))
+                v.text("count", "${core.effect_count()} effects | Motion Tile excluded", bone.Style { font_size: 12.0, weight: .Bold, color: lk.accent2 })
+            })
+            for cat in core.effect_categories_unique() {
+                v.row("cat_${cat}", bone.Style { align: .Center, gap: 8.0 }, { mut v =>
+                    v.text("cat_name_${cat}", cat.clone(), line_style(lk))
+                    v.text("cat_count_${cat}", "${core.category_count(cat)}", mono_style(lk, 12.0))
+                })
+            }
+            v.text("catalog_hint", "Effect ids, names and categories are ported from the original APK. CPU shader implementations for this catalog are not wired into the renderer yet; the controls above are the current clean-room implementation.", hint_style(lk))
+        })
+
         v.button("fx_reset", "Reset effects", .ResetFx, action_btn(lk, true))
         v.text("fx_note", "Effects are evaluated per frame from the timeline and saved with the project.", hint_style(lk))
     }
@@ -1384,7 +1435,17 @@ fn export_tab(s: State, lk: Look, mut v: bone.View<Msg>) {
             v.text("estimate", "Estimated output ~${mb_text(plan.estimated_bytes)} at ${plan.bitrate_kbps} kbps", line_style(lk))
             v.text("key_short", "Content key ${core.short_key(plan.content_key)}", mono_style(lk, 12.0))
             v.text("key_full", plan.content_key, mono_style(lk, 9.0))
-            v.text("note", "Video encoding is not part of this build: Bone Native has no MediaCodec bridge, so no MP4 is written. Every value above is computed live from the project.", hint_style(lk))
+            v.text("note", "Export renders every frame in pure Blood and encodes H.264 into an MP4 with Android MediaCodec and MediaMuxer. Every value above is computed live from the project.", hint_style(lk))
+        })
+
+        v.col("job", card_style(lk), { mut v =>
+            v.text("title", "MP4 EXPORT", bone.Style { font_size: 11.0, weight: .Bold, color: lk.dim, letter_spacing: 0.8 })
+            v.text("status", s.export_status, line_style(lk))
+            if s.export_path.len() > 0 {
+                v.text("path", s.export_path, mono_style(lk, 10.0))
+            }
+            v.button("start", if s.exporting { "Encoding..." } else { "Export MP4" }, .StartExport, primary_btn(lk))
+            v.text("engine", "Renderer: pure-Blood frame loop | Encoder: MediaCodec video/avc (YUV420 flexible) | Muxer: MediaMuxer MPEG_4 | Output: app cache directory", hint_style(lk))
         })
 
         v.col("pipeline", card_style(lk), { mut v =>

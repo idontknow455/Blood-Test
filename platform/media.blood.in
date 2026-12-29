@@ -1,0 +1,319 @@
+/// Real H.264/MP4 export for Android, in pure Blood JNI calls.
+///
+/// This file is installed as `bone/media.blood` by `tools/build-android.sh`.
+/// `bone/livedroid.blood` starts a Java worker thread, which calls
+/// `tsuki_media_run(env, job)`. The job renders every frame with `core` and
+/// feeds it to `android.media.MediaCodec` (`video/avc`, YUV420 flexible input),
+/// draining the codec into `android.media.MediaMuxer` (MPEG_4). No Java/Kotlin
+/// app code, no WebView, no C file: only raw JNI table functions.
+namespace bone
+
+const JOB_STATUS: u64 = 8
+const JOB_RESULT: u64 = 9
+const JOB_RESULT_LEN: u64 = 10
+const JOB_BYTES: u64 = 11
+const JOB_WIDTH: u64 = 12
+const JOB_HEIGHT: u64 = 13
+const JOB_FRAMES: u64 = 14
+
+// Android Java methods, each with a slot of its own in bone's found-method table.
+const MEDIA_CREATE_ENCODER: bone.Java = bone.Java { at: 2300, on: c"android/media/MediaCodec", name: c"createEncoderByType", sig: c"(Ljava/lang/String;)Landroid/media/MediaCodec;" }
+const MF_CREATE_VIDEO: bone.Java = bone.Java { at: 2301, on: c"android/media/MediaFormat", name: c"createVideoFormat", sig: c"(Ljava/lang/String;II)Landroid/media/MediaFormat;" }
+const MF_SET_INT: bone.Java = bone.Java { at: 2302, on: c"android/media/MediaFormat", name: c"setInteger", sig: c"(Ljava/lang/String;I)V" }
+const CODEC_CONFIGURE: bone.Java = bone.Java { at: 2303, on: c"android/media/MediaCodec", name: c"configure", sig: c"(Landroid/media/MediaFormat;Landroid/view/Surface;Landroid/media/MediaCodec$$CryptoInfo;I)V" }
+const CODEC_START: bone.Java = bone.Java { at: 2304, on: c"android/media/MediaCodec", name: c"start", sig: c"()V" }
+const DEQUEUE_INPUT: bone.Java = bone.Java { at: 2305, on: c"android/media/MediaCodec", name: c"dequeueInputBuffer", sig: c"(J)I" }
+const GET_INPUT_IMAGE: bone.Java = bone.Java { at: 2306, on: c"android/media/MediaCodec", name: c"getInputImage", sig: c"(I)Landroid/media/Image;" }
+const QUEUE_INPUT: bone.Java = bone.Java { at: 2307, on: c"android/media/MediaCodec", name: c"queueInputBuffer", sig: c"(IIIJI)V" }
+const DEQUEUE_OUTPUT: bone.Java = bone.Java { at: 2308, on: c"android/media/MediaCodec", name: c"dequeueOutputBuffer", sig: c"(Landroid/media/MediaCodec$$BufferInfo;J)I" }
+const GET_OUTPUT_FORMAT: bone.Java = bone.Java { at: 2309, on: c"android/media/MediaCodec", name: c"getOutputFormat", sig: c"()Landroid/media/MediaFormat;" }
+const GET_OUTPUT_BUFFER: bone.Java = bone.Java { at: 2310, on: c"android/media/MediaCodec", name: c"getOutputBuffer", sig: c"(I)Ljava/nio/ByteBuffer;" }
+const RELEASE_OUTPUT: bone.Java = bone.Java { at: 2311, on: c"android/media/MediaCodec", name: c"releaseOutputBuffer", sig: c"(IZ)V" }
+const CODEC_STOP: bone.Java = bone.Java { at: 2312, on: c"android/media/MediaCodec", name: c"stop", sig: c"()V" }
+const CODEC_RELEASE: bone.Java = bone.Java { at: 2313, on: c"android/media/MediaCodec", name: c"release", sig: c"()V" }
+const IMAGE_PLANES: bone.Java = bone.Java { at: 2314, on: c"android/media/Image", name: c"getPlanes", sig: c"()[Landroid/media/Image$$Plane;" }
+const PLANE_BUFFER: bone.Java = bone.Java { at: 2315, on: c"android/media/Image$$Plane", name: c"getBuffer", sig: c"()Ljava/nio/ByteBuffer;" }
+const PLANE_ROW: bone.Java = bone.Java { at: 2316, on: c"android/media/Image$$Plane", name: c"getRowStride", sig: c"()I" }
+const PLANE_PIXEL: bone.Java = bone.Java { at: 2317, on: c"android/media/Image$$Plane", name: c"getPixelStride", sig: c"()I" }
+const BUF_POSITION: bone.Java = bone.Java { at: 2318, on: c"java/nio/ByteBuffer", name: c"position", sig: c"(I)Ljava/nio/Buffer;" }
+const BUF_LIMIT: bone.Java = bone.Java { at: 2319, on: c"java/nio/ByteBuffer", name: c"limit", sig: c"(I)Ljava/nio/Buffer;" }
+const MUXER_NEW: bone.Java = bone.Java { at: 2320, on: c"android/media/MediaMuxer", name: c"<init>", sig: c"(Ljava/lang/String;I)V" }
+const MUXER_ADD_TRACK: bone.Java = bone.Java { at: 2321, on: c"android/media/MediaMuxer", name: c"addTrack", sig: c"(Landroid/media/MediaFormat;)I" }
+const MUXER_START: bone.Java = bone.Java { at: 2322, on: c"android/media/MediaMuxer", name: c"start", sig: c"()V" }
+const MUXER_WRITE: bone.Java = bone.Java { at: 2323, on: c"android/media/MediaMuxer", name: c"writeSampleData", sig: c"(ILjava/nio/ByteBuffer;Landroid/media/MediaCodec$$BufferInfo;)V" }
+const MUXER_STOP: bone.Java = bone.Java { at: 2324, on: c"android/media/MediaMuxer", name: c"stop", sig: c"()V" }
+const MUXER_RELEASE: bone.Java = bone.Java { at: 2325, on: c"android/media/MediaMuxer", name: c"release", sig: c"()V" }
+const BUF_INFO_NEW: bone.Java = bone.Java { at: 2326, on: c"android/media/MediaCodec$$BufferInfo", name: c"<init>", sig: c"()V" }
+const ARRAY_LEN: bone.Java = bone.Java { at: 2327, on: c"java/lang/reflect/Array", name: c"getLength", sig: c"(Ljava/lang/Object;)I" }
+const ARRAY_GET: bone.Java = bone.Java { at: 2328, on: c"java/lang/reflect/Array", name: c"get", sig: c"(Ljava/lang/Object;I)Ljava/lang/Object;" }
+const FILE_NEW: bone.Java = bone.Java { at: 2329, on: c"java/io/File", name: c"<init>", sig: c"(Ljava/lang/String;)V" }
+const FILE_LENGTH: bone.Java = bone.Java { at: 2330, on: c"java/io/File", name: c"length", sig: c"()J" }
+const FILE_EXISTS: bone.Java = bone.Java { at: 2331, on: c"java/io/File", name: c"exists", sig: c"()Z" }
+
+fn job_put(job: u64, at: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(job + at * 8).write(v)
+}
+
+fn job_get(job: u64, at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(job + at * 8).read()
+}
+
+fn str_from_job(job: u64, ptr_at: u64, len_at: u64) -> str needs { std.Unsafe } {
+    let ptr = job_get(job, ptr_at)
+    let len = job_get(job, len_at)
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(std.ffi.MutPtr.from_raw<u8>(ptr + i).read())
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+fn report(job: u64, status: i32, text: str) -> i32 needs { bone.Vm, std.Unsafe } {
+    let p = bone.Vm.room(1, text.len() + 1)
+    let i: u64 = 0
+    while i < text.len() {
+        std.ffi.MutPtr.from_raw<u8>(p + i).write(text.byte(i))
+        i += 1
+    }
+    job_put(job, JOB_RESULT, p)
+    job_put(job, JOB_RESULT_LEN, text.len())
+    job_put(job, JOB_STATUS, status.to_u32().to_u64())
+    status
+}
+
+/// Function pointer `n` in this thread's JNI table.
+fn jni_fn(env: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.MutPtr.from_raw<u64>(env).read()
+    std.ffi.MutPtr.from_raw<u64>(table + n * 8).read()
+}
+
+/// JNI `GetDirectBufferAddress` (index 230 in the JNI function table).
+fn direct_address(env: u64, buf: u64) -> u64 needs { bone.Vm, std.Unsafe } {
+    bone.Vm.word1(jni_fn(env, 230), env, buf)
+}
+
+/// Copies one I420 plane into an Image.Plane buffer, respecting row and pixel stride.
+fn copy_plane(d: bone.Droid, planes: u64, which: u64, data: Vec<u8>, offset: u64, w: u64, h: u64) needs { bone.Vm, std.Unsafe } {
+    let plane = d.still(ARRAY_GET, [planes, bone.ji(which.to_i32())])
+    if plane == 0 { return }
+    let buffer = d.obj(plane, PLANE_BUFFER, [0])
+    if buffer == 0 { return }
+    let row_stride = d.int(plane, PLANE_ROW, [0])
+    let pixel_stride = d.int(plane, PLANE_PIXEL, [0])
+    if row_stride <= 0 || pixel_stride <= 0 { return }
+    let addr = direct_address(d.env, buffer)
+    if addr == 0 { return }
+    let rs = row_stride.to_u64()
+    let ps = pixel_stride.to_u64()
+    let y: u64 = 0
+    while y < h {
+        let src_row = offset + y * w
+        let dst_row = addr + y * rs
+        if ps == 1 {
+            let x: u64 = 0
+            while x < w {
+                std.ffi.MutPtr.from_raw<u8>(dst_row + x).write(data[src_row + x])
+                x += 1
+            }
+        } else {
+            let x: u64 = 0
+            while x < w {
+                std.ffi.MutPtr.from_raw<u8>(dst_row + x * ps).write(data[src_row + x])
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+struct MuxState {
+    track: i32 = -1
+    started: bool = false
+    done: bool = false
+    failed: bool = false
+}
+
+fn ensure_mux(d: bone.Droid, codec: u64, muxer: u64, mut st: MuxState) -> bool needs { bone.Vm, std.Unsafe } {
+    if st.started { return true }
+    let ofmt = d.obj(codec, GET_OUTPUT_FORMAT, [0])
+    if ofmt == 0 {
+        st.failed = true
+        return false
+    }
+    let tr = d.int(muxer, MUXER_ADD_TRACK, [ofmt])
+    d.run(muxer, MUXER_START, [0])
+    st.track = tr
+    st.started = true
+    true
+}
+
+fn drain(d: bone.Droid, codec: u64, muxer: u64, info: u64, timeout_us: i32, mut st: MuxState) -> bool needs { bone.Vm, std.Unsafe } {
+    if st.done || st.failed { return st.done }
+    let wait = if timeout_us < 0 { 0 } else { timeout_us }
+    let loops: u64 = 0
+    while loops < 200000 {
+        loops += 1
+        let oi = d.int(codec, DEQUEUE_OUTPUT, [info, wait.to_i64().to_u64()])
+        if oi == -1 {
+            if wait == 0 { return false }
+            continue
+        }
+        if oi == -2 {
+            if !ensure_mux(d, codec, muxer, mut st) { return false }
+            if wait == 0 { return false }
+            continue
+        }
+        if oi < 0 {
+            if wait == 0 { return false }
+            continue
+        }
+        if !st.started {
+            if !ensure_mux(d, codec, muxer, mut st) { return false }
+        }
+        let flags = d.int_field(info, c"android/media/MediaCodec$$BufferInfo", c"flags")
+        let size = d.int_field(info, c"android/media/MediaCodec$$BufferInfo", c"size")
+        let off = d.int_field(info, c"android/media/MediaCodec$$BufferInfo", c"offset")
+        if flags & 2 == 0 && size > 0 {
+            let obuf = d.obj(codec, GET_OUTPUT_BUFFER, [bone.ji(oi)])
+            if obuf == 0 {
+                st.failed = true
+                return false
+            }
+            d.run(obuf, BUF_POSITION, [bone.ji(off)])
+            d.run(obuf, BUF_LIMIT, [bone.ji(off + size)])
+            d.run(muxer, MUXER_WRITE, [bone.ji(st.track), obuf, info])
+        }
+        d.run(codec, RELEASE_OUTPUT, [bone.ji(oi), 0])
+        if flags & 4 != 0 {
+            st.done = true
+            return true
+        }
+        if wait == 0 { return false }
+    }
+    st.failed = true
+    false
+}
+
+/// Entry point called from `bone/livedroid.blood` on the encoder thread.
+pub fn run_media(env: u64, job: u64) -> i32 needs { bone.Vm, std.Unsafe } {
+    let at = job_get(job, 1)
+    let d = bone.Droid { env, at }
+    let project_json = str_from_job(job, 2, 3)
+    let preset = str_from_job(job, 4, 5)
+    let outpath = str_from_job(job, 6, 7)
+    let sess = core.export_session(project_json, preset)
+    let meta = core.export_meta(sess)
+    let w = meta.width
+    let h = meta.height
+    let total = meta.total_frames
+    let fps = meta.fps
+    let fps_int = if fps < 1.0 { 30 } else { fps.round().to_i32() }
+    job_put(job, JOB_WIDTH, w.to_u64())
+    job_put(job, JOB_HEIGHT, h.to_u64())
+    job_put(job, JOB_FRAMES, total)
+
+    let codec = d.still(MEDIA_CREATE_ENCODER, [d.words("video/avc")])
+    if codec == 0 { return report(job, 500, "No H.264 encoder (video/avc) is available on this device") }
+    let format = d.still(MF_CREATE_VIDEO, [d.words("video/avc"), bone.ji(w.to_i32()), bone.ji(h.to_i32())])
+    if format == 0 { return report(job, 500, "Could not create the MediaFormat for the H.264 encoder") }
+    d.run(format, MF_SET_INT, [d.words("color-format"), bone.ji(21)])
+    d.run(format, MF_SET_INT, [d.words("bitrate"), bone.ji(meta.bitrate_kbps.to_i32() * 1000)])
+    d.run(format, MF_SET_INT, [d.words("frame-rate"), bone.ji(fps_int)])
+    d.run(format, MF_SET_INT, [d.words("i-frame-interval"), bone.ji(1)])
+    d.run(codec, CODEC_CONFIGURE, [format, 0, 0, 1])
+    d.run(codec, CODEC_START, [0])
+    let muxer = d.make(MUXER_NEW, [d.words(outpath), bone.ji(0)])
+    if muxer == 0 {
+        d.run(codec, CODEC_STOP, [0])
+        d.run(codec, CODEC_RELEASE, [0])
+        return report(job, 500, "Could not open the MP4 muxer for ${outpath}")
+    }
+    let info = d.make(BUF_INFO_NEW, [0])
+    if info == 0 {
+        d.run(muxer, MUXER_RELEASE, [0])
+        d.run(codec, CODEC_STOP, [0])
+        d.run(codec, CODEC_RELEASE, [0])
+        return report(job, 500, "Could not allocate MediaCodec.BufferInfo")
+    }
+
+    let state = MuxState {}
+    let failure = ""
+    let i: u64 = 0
+    let idle: u64 = 0
+    let ysize = w.to_u64() * h.to_u64()
+    let csize = (w.to_u64() / 2) * (h.to_u64() / 2)
+    let frame_size = (ysize + csize * 2).to_i32()
+    while i < total {
+        let index = d.int(codec, DEQUEUE_INPUT, [10000u64])
+        if index < 0 {
+            idle += 1
+            let _ = drain(d, codec, muxer, info, 0, mut state)
+            if state.failed {
+                failure = "MediaCodec failed while encoding frame ${i}"
+                break
+            }
+            if idle > 3000 {
+                failure = "MediaCodec stopped accepting input at frame ${i}"
+                break
+            }
+            continue
+        }
+        idle = 0
+        d.frame()
+        let image = d.obj(codec, GET_INPUT_IMAGE, [bone.ji(index)])
+        if image == 0 {
+            d.end_frame()
+            failure = "getInputImage returned no image at frame ${i}"
+            break
+        }
+        let planes = d.obj(image, IMAGE_PLANES, [0])
+        let pcount = d.still_int(ARRAY_LEN, [planes])
+        if planes == 0 || pcount < 3 {
+            d.end_frame()
+            failure = "H.264 encoder input image has fewer than 3 planes"
+            break
+        }
+        let data = core.export_frame_i420(sess, i)
+        let cw = w.to_u64() / 2
+        let ch = h.to_u64() / 2
+        copy_plane(d, planes, 0, data, 0, w.to_u64(), h.to_u64())
+        copy_plane(d, planes, 1, data, ysize, cw, ch)
+        copy_plane(d, planes, 2, data, ysize + csize, cw, ch)
+        let pts = (i.to_f64() * 1000000.0 / fps.to_f64()).to_i64()
+        let flags: i32 = if i + 1 == total { 4 } else { 0 }
+        d.run(codec, QUEUE_INPUT, [bone.ji(index), bone.ji(0), bone.ji(frame_size), pts.to_u64(), bone.ji(flags)])
+        d.end_frame()
+        let _ = drain(d, codec, muxer, info, 0, mut state)
+        if state.failed {
+            failure = "MediaCodec failed while draining frame ${i}"
+            break
+        }
+        i += 1
+    }
+    if failure.len() == 0 && !state.done {
+        let _ = drain(d, codec, muxer, info, 10000, mut state)
+    }
+    if failure.len() == 0 {
+        if state.failed { failure = "MediaCodec failed while draining the final frames" }
+        else if !state.done { failure = "MediaCodec did not signal end of stream" }
+    }
+    if state.started { d.run(muxer, MUXER_STOP, [0]) }
+    d.run(muxer, MUXER_RELEASE, [0])
+    d.run(codec, CODEC_STOP, [0])
+    d.run(codec, CODEC_RELEASE, [0])
+    if failure.len() > 0 {
+        return report(job, 500, "MP4 export failed: ${failure}")
+    }
+    let file = d.make(FILE_NEW, [d.words(outpath)])
+    if file == 0 || !d.yes(file, FILE_EXISTS, [0]) {
+        return report(job, 500, "MP4 muxer finished but ${outpath} does not exist")
+    }
+    let len = d.long(file, FILE_LENGTH, [0])
+    if len <= 0 {
+        return report(job, 500, "MP4 muxer wrote an empty file at ${outpath}")
+    }
+    job_put(job, JOB_BYTES, len.to_u64())
+    report(job, 200, "Exported ${total} frames to ${outpath} (${len} bytes, ${w}x${h} at ${fps_int} fps)")
+}

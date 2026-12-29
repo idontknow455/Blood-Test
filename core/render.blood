@@ -1,0 +1,462 @@
+/// Frame renderer for preview and export.
+///
+/// Renders the timeline model to a straight-alpha RGBA buffer pixel by pixel:
+/// a night gradient canvas, then every visible layer (Adjustment gradients,
+/// Video/Image clip cards, bitmap-font text) with its keyframed transform and
+/// opacity, then layer effects, project grade, vignette and grain. The result
+/// is packed to I420 (Y + U + V) for the Android H.264 encoder.
+namespace core
+
+pub struct ExportSession {
+    pub project: Project
+    pub preset_id: str = "1080p30"
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: f32 = 30.0
+    pub bitrate_kbps: u32 = 12000
+    pub total_frames: u64 = 0
+}
+
+@derive(Copy)
+pub struct ExportMeta {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f32 = 30.0
+    pub bitrate_kbps: u32 = 12000
+    pub total_frames: u64 = 0
+}
+
+pub fn export_session(project_json: str, preset_id: str) -> ExportSession {
+    let parsed = project_from_json(project_json)
+    let p = match parsed {
+        .Some(v) => v
+        .None => Project.demo()
+    }
+    export_session_of(p, preset_id)
+}
+
+pub fn export_session_of(p: Project, preset_id: str) -> ExportSession {
+    let plan = export_plan(p, preset_id)
+    let pr = preset_by_id(plan.preset_id)
+    ExportSession {
+        project: p.clone()
+        preset_id: pr.id.clone()
+        width: plan.width
+        height: plan.height
+        fps: plan.fps
+        bitrate_kbps: plan.bitrate_kbps
+        total_frames: plan.total_frames
+    }
+}
+
+pub fn export_meta(s: ExportSession) -> ExportMeta {
+    ExportMeta { width: s.width, height: s.height, fps: s.fps, bitrate_kbps: s.bitrate_kbps, total_frames: s.total_frames }
+}
+
+fn tint_rgb(tint: u32) -> Rgb {
+    let r = ((tint >> 16) & 255).to_f32() / 255.0
+    let g = ((tint >> 8) & 255).to_f32() / 255.0
+    let b = (tint & 255).to_f32() / 255.0
+    Rgb { r, g, b }
+}
+
+fn scale_rgb(c: Rgb, k: f32) -> Rgb { Rgb { r: clamp01(c.r * k), g: clamp01(c.g * k), b: clamp01(c.b * k) } }
+
+fn mix_rgb3(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let u = clamp01(t)
+    Rgb { r: a.r + (b.r - a.r) * u, g: a.g + (b.g - a.g) * u, b: a.b + (b.b - a.b) * u }
+}
+
+fn byte01(v: u8) -> f32 { v.to_f32() / 255.0 }
+
+fn to_byte(v: f32) -> u8 { (clamp01(v) * 255.0 + 0.5).to_u64().to_u8() }
+
+/// Blends a straight-alpha colour over one pixel of the RGBA buffer.
+fn blend_px(mut buf: Vec<u8>, w: u64, h: u64, x: i64, y: i64, c: Rgb, a: f32) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= w || yu >= h { return }
+    let al = clamp01(a)
+    if al <= 0.0 { return }
+    let i = (yu * w + xu) * 4
+    let ia = 1.0 - al
+    buf[i] = to_byte(c.r * al + byte01(buf[i]) * ia)
+    buf[i + 1] = to_byte(c.g * al + byte01(buf[i + 1]) * ia)
+    buf[i + 2] = to_byte(c.b * al + byte01(buf[i + 2]) * ia)
+}
+
+// ---------------------------------------------------------------------------
+// 5x7 bitmap font: one u64 per glyph, 7 rows of 5 bits (bit row*5+col)
+// ---------------------------------------------------------------------------
+
+fn g5(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64) -> u64 {
+    r6 | (r5 << 5) | (r4 << 10) | (r3 << 15) | (r2 << 20) | (r1 << 25) | (r0 << 30)
+}
+
+/// Glyph bitmap for an uppercase/digit/punctuation character, or 0 for space.
+pub fn glyph_bits(c: u32) -> u64 {
+    let k = if c >= 97 && c <= 122 { c - 32 } else { c }
+    match k {
+        65 => g5(0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11) // A
+        66 => g5(0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E) // B
+        67 => g5(0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E) // C
+        68 => g5(0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E) // D
+        69 => g5(0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F) // E
+        70 => g5(0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10) // F
+        71 => g5(0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F) // G
+        72 => g5(0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11) // H
+        73 => g5(0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E) // I
+        74 => g5(0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C) // J
+        75 => g5(0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11) // K
+        76 => g5(0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F) // L
+        77 => g5(0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11) // M
+        78 => g5(0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11) // N
+        79 => g5(0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E) // O
+        80 => g5(0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10) // P
+        81 => g5(0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D) // Q
+        82 => g5(0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11) // R
+        83 => g5(0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E) // S
+        84 => g5(0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04) // T
+        85 => g5(0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E) // U
+        86 => g5(0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04) // V
+        87 => g5(0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A) // W
+        88 => g5(0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11) // X
+        89 => g5(0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04) // Y
+        90 => g5(0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F) // Z
+        48 => g5(0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E) // 0
+        49 => g5(0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E) // 1
+        50 => g5(0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F) // 2
+        51 => g5(0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E) // 3
+        52 => g5(0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02) // 4
+        53 => g5(0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E) // 5
+        54 => g5(0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E) // 6
+        55 => g5(0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08) // 7
+        56 => g5(0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E) // 8
+        57 => g5(0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C) // 9
+        45 => g5(0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00) // -
+        46 => g5(0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C) // .
+        33 => g5(0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04) // !
+        63 => g5(0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04) // ?
+        58 => g5(0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00) // :
+        47 => g5(0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10) // /
+        95 => g5(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F) // _
+        43 => g5(0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00) // +
+        42 => g5(0x00, 0x15, 0x0E, 0x1F, 0x0E, 0x15, 0x00) // *
+        35 => g5(0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A) // #
+        40 => g5(0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02) // (
+        41 => g5(0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08) // )
+        _ => 0
+    }
+}
+
+/// Number of glyphs a text fits, capped so huge names stay bounded.
+fn glyph_count(s: str) -> u64 {
+    let n = s.len()
+    if n > 48 { 48 } else { n }
+}
+
+fn glyph_at(s: str, i: u64) -> u32 {
+    let k: u64 = 0
+    let out: u32 = 32
+    for c: u32 in s.chars() {
+        if k == i { out = c }
+        k += 1
+    }
+    out
+}
+
+/// Draws text with the 5x7 font, transformed around the frame centre.
+fn draw_text(mut buf: Vec<u8>, w: u64, h: u64, text: str, cx: f64, cy: f64, unit_x: f64, unit_y: f64, scale: f64, rot: f64, col: Rgb, alpha: f32) {
+    let n = glyph_count(text)
+    if n == 0 { return }
+    let p = 13.0 * scale
+    let adv = 6.0 * p
+    let total_w = n.to_f64() * adv - p
+    let total_h = 7.0 * p
+    let cs = std.f64.cos(rot)
+    let sn = std.f64.sin(rot)
+    let rad = std.f64.sqrt(total_w * total_w + total_h * total_h) * 0.5 + 3.0
+    let x0 = (cx - rad).floor().to_i64()
+    let x1 = (cx + rad).ceil().to_i64()
+    let y0 = (cy - rad).floor().to_i64()
+    let y1 = (cy + rad).ceil().to_i64()
+    if cx + rad < 0.0 || cy + rad < 0.0 || cx - rad > w.to_f64() || cy - rad > h.to_f64() { return }
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let dx = x.to_f64() - cx
+            let dy = y.to_f64() - cy
+            let lx = (dx * cs + dy * sn) / unit_x
+            let ly = (-dx * sn + dy * cs) / unit_y
+            let gx = (lx + total_w * 0.5) / adv
+            let gy = (ly + total_h * 0.5) / p
+            if gx >= 0.0 && gy >= 0.0 {
+                let gi = gx.floor().to_u64()
+                let row = gy.floor().to_u64()
+                if gi < n && row < 7 {
+                    let u = gx - gi.to_f64()
+                    let v = gy - row.to_f64()
+                    let colf = ((u - 1.0 / 6.0) * 6.0).floor()
+                    let bits = glyph_bits(glyph_at(text, gi))
+                    if colf >= 0.0 && colf < 5.0 {
+                        let bit = row * 5 + colf.to_u64()
+                        if (bits >> bit) & 1 != 0 {
+                            // soft shadow behind the glyph
+                            let sx = x + 1 + (p * 0.08).round().to_i64()
+                            let sy = y + 2 + (p * 0.1).round().to_i64()
+                            blend_px(mut buf, w, h, sx, sy, Rgb { r: 0.0, g: 0.0, b: 0.02 }, alpha * 0.55)
+                            blend_px(mut buf, w, h, x, y, col, alpha)
+                        }
+                    }
+                    let _ = v
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn layer_col(l: Layer) -> Rgb {
+    let c = tint_rgb(l.tint)
+    Rgb {
+        r: apply_brightness(c, l.fx_brightness).r
+        g: apply_brightness(c, l.fx_brightness).g
+        b: apply_brightness(c, l.fx_brightness).b
+    }
+}
+
+fn graded_layer(l: Layer, c: Rgb) -> Rgb {
+    let a = apply_brightness(c, l.fx_brightness)
+    let b = apply_contrast(a, l.fx_contrast)
+    let d = apply_saturation(b, l.fx_saturation)
+    apply_glow(d, l.fx_glow)
+}
+
+/// Fills the canvas with the night gradient, then composites every layer.
+pub fn render_rgba(p: Project, w: u32, h: u32, time: f32, frame: u64) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let buf = Vec.filled<u8>(wu * hu * 4, 0u8)
+    // 1) night gradient canvas (135 degrees, deep blue to near black)
+    let top = Rgb { r: 0.075, g: 0.10, b: 0.21 }
+    let bot = Rgb { r: 0.015, g: 0.02, b: 0.06 }
+    let inv_w = if wu > 1 { 1.0 / (wu - 1).to_f32() } else { 0.0 }
+    let inv_h = if hu > 1 { 1.0 / (hu - 1).to_f32() } else { 0.0 }
+    let y = 0u64
+    while y < hu {
+        let v = y.to_f32() * inv_h
+        let x = 0u64
+        while x < wu {
+            let u = x.to_f32() * inv_w
+            let c = mix_rgb3(top, bot, (u + v) * 0.5)
+            let i = (y * wu + x) * 4
+            buf[i] = to_byte(c.r)
+            buf[i + 1] = to_byte(c.g)
+            buf[i + 2] = to_byte(c.b)
+            buf[i + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    let ux = w.to_f64() / 1920.0
+    let uy = h.to_f64() / 1080.0
+    let fcx = w.to_f64() * 0.5
+    let fcy = h.to_f64() * 0.5
+    // 2) layers bottom to top
+    for li in 0..p.layers.len() {
+        let l = p.layers[li].clone()
+        if !l.visible || l.kind == .Audio || l.kind == .Null { continue }
+        if time < l.start || time > l.end { continue }
+        let op = clamp01(l.value_at(0, time))
+        if op <= 0.001 { continue }
+        let base = layer_col(l)
+        let px = l.value_at(1, time).to_f64() * ux
+        let py = l.value_at(2, time).to_f64() * uy
+        let sc = l.value_at(3, time).to_f64()
+        let rot = l.value_at(4, time).to_f64() * std.f64.PI / 180.0
+        if l.kind == .Adjustment {
+            // full-frame tinted wash with a diagonal falloff
+            let a_col = graded_layer(l, base)
+            let b_col = graded_layer(l, scale_rgb(base, 0.26))
+            let yy = (0.0f64).to_i64()
+            let hh = h.to_i64()
+            let ww = w.to_i64()
+            while yy < hh {
+                let vv = yy.to_f64() / (if hu > 0 { hu } else { 1 }).to_f64()
+                let xx = (0.0f64).to_i64()
+                while xx < ww {
+                    let uu = xx.to_f64() / (if wu > 0 { wu } else { 1 }).to_f64()
+                    let g = mix_rgb3(a_col, b_col, ((uu + vv) * 0.5).to_f32())
+                    blend_px(mut buf, wu, hu, xx, yy, g, op)
+                    xx += 1
+                }
+                yy += 1
+            }
+        } else if l.kind == .Text {
+            let len = glyph_count(l.name)
+            let psize = 13.0 * sc
+            let total_w = if len > 0 { len.to_f64() * 6.0 * psize - psize } else { 0.0 }
+            let cx = fcx + px - total_w * 0.5 * ux
+            let cy = fcy + py
+            let tc = graded_layer(l, mix_rgb3(base, Rgb { r: 1.0, g: 1.0, b: 1.0 }, 0.84))
+            draw_text(mut buf, wu, hu, l.name, cx, cy, ux, uy, sc, rot, tc, op)
+        } else {
+            // Video / Image: a clip card with a tinted gradient and a moon highlight
+            let hw = 500.0
+            let hh = 290.0
+            let cs = std.f64.cos(rot)
+            let sn = std.f64.sin(rot)
+            let cx = fcx + px
+            let cy = fcy + py
+            let rad = std.f64.sqrt(hw * hw + hh * hh) * sc + 2.0
+            let by0 = (cy - rad).floor().to_i64()
+            let by1 = (cy + rad).ceil().to_i64()
+            let bx0 = (cx - rad).floor().to_i64()
+            let bx1 = (cx + rad).ceil().to_i64()
+            if by0 < 0 { by0 = 0 }
+            if bx0 < 0 { bx0 = 0 }
+            let wi = w.to_i64()
+            let hi2 = h.to_i64()
+            if by1 > hi2 { by1 = hi2 }
+            if bx1 > wi { bx1 = wi }
+            let a_col = graded_layer(l, base)
+            let b_col = graded_layer(l, scale_rgb(base, 0.32))
+            let yy = by0
+            while yy < by1 {
+                let xx = bx0
+                while xx < bx1 {
+                    let dx = xx.to_f64() - cx
+                    let dy = yy.to_f64() - cy
+                    let lx = (dx * cs + dy * sn) / (ux * sc)
+                    let ly = (-dx * sn + dy * cs) / (uy * sc)
+                    if lx > -hw && lx < hw && ly > -hh && ly < hh {
+                        let u = (lx + hw) / (2.0 * hw)
+                        let v = (ly + hh) / (2.0 * hh)
+                        let c = mix_rgb3(a_col, b_col, (u * 0.7 + v * 0.5).to_f32())
+                        // moon disc: bright circular highlight in the card
+                        let mdx = lx + 150.0
+                        let mdy = ly + 55.0
+                        let d2 = mdx * mdx + mdy * mdy
+                        if d2 < 9216.0 {
+                            let md = std.f64.sqrt(d2) / 96.0
+                            let rim = clamp01((1.0 - md).to_f32() * 3.0)
+                            let mc = Rgb { r: 0.96, g: 0.95, b: 0.86 }
+                            c = mix_rgb3(c, mc, rim * 0.92)
+                        } else if d2 < 36864.0 {
+                            let halo = 1.0 - (std.f64.sqrt(d2) - 96.0) / 96.0
+                            let hf = clamp01(halo.to_f32()) * 0.22
+                            c = mix_rgb3(c, Rgb { r: 1.0, g: 0.96, b: 0.82 }, hf)
+                        }
+                        // soft rounded edge
+                        let ex = hw - std.f64.abs(lx)
+                        let ey = hh - std.f64.abs(ly)
+                        let emin = if ex < ey { ex } else { ey }
+                        let edge_span = (4.0 * ux).to_f32()
+                        let edge = clamp01(if edge_span > 0.01 { emin.to_f32() / edge_span } else { 1.0 })
+                        blend_px(mut buf, wu, hu, xx, yy, c, op * edge)
+                    }
+                    xx += 1
+                }
+                yy += 1
+            }
+        }
+    }
+    // 3) project grade, vignette and grain when any of them is active
+    if grade_active_count(p) > 0 || p.vignette > 0.0 || p.grain > 0.0 {
+        let yy = 0u64
+        while yy < hu {
+            let v = yy.to_f32() * inv_h
+            let xx = 0u64
+            while xx < wu {
+                let u = xx.to_f32() * inv_w
+                let i = (yy * wu + xx) * 4
+                let c = Rgb { r: byte01(buf[i]), g: byte01(buf[i + 1]), b: byte01(buf[i + 2]) }
+                let a = grade_rgb(p, c)
+                let vig = vignette_factor(u, v, p.vignette)
+                let g = grain_at(xx.to_u32(), yy.to_u32(), frame) * clamp01(p.grain) * 0.12
+                buf[i] = to_byte(a.r * vig + g)
+                buf[i + 1] = to_byte(a.g * vig + g)
+                buf[i + 2] = to_byte(a.b * vig + g)
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+    buf
+}
+
+fn clamp_byte(v: f32) -> u8 {
+    let n = (v + 0.5).to_i64()
+    let c = if n < 0 { 0 } else if n > 255 { 255 } else { n }
+    c.to_u8()
+}
+
+/// Converts straight RGBA8 (width*height*4) to planar I420 (Y, then U, then V).
+/// Uses BT.601 limited range, averaging chroma over each 2x2 block.
+pub fn rgba_to_i420(rgba: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cw = wu / 2
+    let ch = hu / 2
+    let ysize = wu * hu
+    let csize = cw * ch
+    let out = Vec.filled<u8>(ysize + csize * 2, 0u8)
+    let y = 0u64
+    while y < hu {
+        let x = 0u64
+        while x < wu {
+            let i = (y * wu + x) * 4
+            let r = byte01(rgba[i])
+            let g = byte01(rgba[i + 1])
+            let b = byte01(rgba[i + 2])
+            let yy = 16.0 + (65.481 * r + 128.553 * g + 24.966 * b)
+            out[y * wu + x] = clamp_byte(yy)
+            x += 1
+        }
+        y += 1
+    }
+    let cy = 0u64
+    while cy < ch {
+        let cx = 0u64
+        while cx < cw {
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            for dy in 0..2u64 {
+                for dx in 0..2u64 {
+                    let i = ((cy * 2 + dy) * wu + (cx * 2 + dx)) * 4
+                    sr += byte01(rgba[i])
+                    sg += byte01(rgba[i + 1])
+                    sb += byte01(rgba[i + 2])
+                }
+            }
+            sr *= 0.25
+            sg *= 0.25
+            sb *= 0.25
+            let u = 128.0 - 37.797 * sr - 74.203 * sg + 112.0 * sb
+            let v = 128.0 + 112.0 * sr - 93.786 * sg - 18.214 * sb
+            out[ysize + cy * cw + cx] = clamp_byte(u)
+            out[ysize + csize + cy * cw + cx] = clamp_byte(v)
+            cx += 1
+        }
+        cy += 1
+    }
+    out
+}
+
+/// Frame `index` (0-based) of the session as an I420 buffer.
+pub fn export_frame_i420(s: ExportSession, index: u64) -> Vec<u8> {
+    let fps = if s.fps < 1.0 { 1.0 } else { s.fps }
+    let time = index.to_f32() / fps
+    let rgba = render_rgba(s.project, s.width, s.height, time, index)
+    rgba_to_i420(rgba, s.width, s.height)
+}
+
+/// Frame `index` as raw RGBA (for previews and tests).
+pub fn export_frame_rgba(s: ExportSession, index: u64) -> Vec<u8> {
+    let fps = if s.fps < 1.0 { 1.0 } else { s.fps }
+    render_rgba(s.project, s.width, s.height, index.to_f32() / fps, index)
+}

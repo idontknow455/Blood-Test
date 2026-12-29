@@ -1,0 +1,44 @@
+namespace core
+
+test "catalog: lists all 170 upstream effects and excludes Motion Tile" {
+    assert effect_count() == 170
+    let all = effects()
+    assert all.len() == 170
+    assert !has_effect("motion_tile")
+    assert has_effect("brightness_contrast")
+    assert has_effect("wave_warp")
+    assert has_effect("zoom_streaks")
+    let cats = effect_categories_unique()
+    assert cats.len() == 12
+}
+
+test "catalog: metadata and lookup match the extracted upstream rows" {
+    let none = EffectInfo { id: "", name: "", category: "", smali: "" }
+    let bc = find_effect("brightness_contrast") ?? none
+    assert bc.name == "Brightness/Contrast"
+    assert bc.category == "Warna"
+    assert bc.smali == "X5eGk7w.smali"
+    let none2 = EffectInfo { id: "", name: "", category: "", smali: "" }
+    let v = find_effect("vignette") ?? none2
+    assert v.name == "Vignette" && v.category == "Warna"
+    let none3 = EffectInfo { id: "", name: "", category: "", smali: "" }
+    let r = find_effect("repeater_morph") ?? none3
+    assert r.name == "Morph Layout" && r.category == "Repeater"
+    assert (find_effect("nope") ?? none).id == ""
+    // Every id is unique and every category is non-empty.
+    let ids = effect_ids()
+    let names = effect_names()
+    let cats = effect_categories()
+    let i = 0u64
+    while i < effect_count() {
+        assert ids[i].len() > 0
+        assert names[i].len() > 0
+        assert cats[i].len() > 0
+        let j = i + 1
+        while j < effect_count() {
+            assert ids[i] != ids[j]
+            j += 1
+        }
+        i += 1
+    }
+}

@@ -1,7 +1,7 @@
 /// Export presets, deterministic content keys and render-plan arithmetic.
-/// Encoding H.264/AAC needs an Android MediaCodec bridge that Bone Native does not
-/// expose, so the app never pretends to write a video: this module computes the real
-/// plan (frame count, duration, size estimate, content hash) an encoder would consume.
+/// The plan drives the real pure-Blood renderer in `core/render.blood`; on Android
+/// `platform/media.blood` encodes each rendered frame to H.264 and muxes an MP4
+/// through MediaCodec and MediaMuxer.
 namespace core
 
 pub struct ExportPreset {

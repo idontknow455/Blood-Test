@@ -1,0 +1,129 @@
+/// Android host hooks for Tsuki's real media export bridge.
+///
+/// This file replaces `bone/livedroid.blood` in the Bone Native checkout read by
+/// `tools/build-android.sh`. It keeps the native media job in shared memory that
+/// is reachable from both the main thread and the Java encoder thread.
+namespace bone
+
+pub struct LiveDroid { }
+
+const AT_MEDIA_WORK: u32 = 490
+const AT_MEDIA_DONE: u32 = 491
+
+const LJ_TOKEN: u64 = 0
+const LJ_AT: u64 = 1
+const LJ_PROJECT: u64 = 2
+const LJ_PROJECT_LEN: u64 = 3
+const LJ_PRESET: u64 = 4
+const LJ_PRESET_LEN: u64 = 5
+const LJ_OUTPATH: u64 = 6
+const LJ_OUTPATH_LEN: u64 = 7
+const LJ_STATUS: u64 = 8
+const LJ_RESULT: u64 = 9
+const LJ_RESULT_LEN: u64 = 10
+const LJ_BYTES: u64 = 128
+
+priv const GET_CACHE_DIR: Java = Java { at: 2200, on: c"android/content/Context", name: c"getCacheDir", sig: c"()Ljava/io/File;" }
+priv const GET_ABS_PATH: Java = Java { at: 2201, on: c"java/io/File", name: c"getAbsolutePath", sig: c"()Ljava/lang/String;" }
+priv const TSUKI_NEW_THREAD: Java = Java { at: 2202, on: c"java/lang/Thread", name: c"<init>", sig: c"(Ljava/lang/Runnable;)V" }
+priv const TSUKI_THREAD_START: Java = Java { at: 2203, on: c"java/lang/Thread", name: c"start", sig: c"()V" }
+
+priv fn lj_put(job: u64, at: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(job + at * 8).write(v)
+}
+
+priv fn lj_get(job: u64, at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(job + at * 8).read()
+}
+
+priv fn copy_in(s: str) -> (u64, u64) needs { Vm, std.Unsafe } {
+    let p = Vm.room(1, s.len() + 1)
+    for i in 0..s.len() { std.ffi.MutPtr.from_raw<u8>(p + i).write(s.byte(i)) }
+    (p, s.len())
+}
+
+priv fn text_at(ptr: u64, len: u64) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(std.ffi.MutPtr.from_raw<u8>(ptr + i).read())
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn fail_job(d: Droid, job: u64, msg: str) needs { Vm, std.Unsafe } {
+    let (p, n) = copy_in(msg)
+    lj_put(job, LJ_RESULT, p)
+    lj_put(job, LJ_RESULT_LEN, n)
+    lj_put(job, LJ_STATUS, 500)
+    d.later(AT_MEDIA_DONE, job, 0)
+}
+
+/// The app asks `media.export` with args `<preset>\n<project json>`. A worker
+/// thread renders the frames and encodes H.264 through MediaCodec/MediaMuxer.
+pub fn DroidHost.live_call<S, Msg>(mut h: DroidHost<S, Msg>, token: u32, module: str, method: str, args: str) -> Did needs { Vm, std.Unsafe } {
+    if module != "media" || method != "export" { return .Unknown }
+    let d = h.d
+    let cut: u64 = 0
+    while cut < args.len() && args.byte(cut) != 10 { cut += 1 }
+    let preset = if cut > 0 { args[0..cut].clone() } else { "1080p30" }
+    let project = if cut + 1 < args.len() { args[cut + 1..args.len()].clone() } else { "" }
+    let job = Vm.room(1, LJ_BYTES)
+    let (pp, pl) = copy_in(project)
+    let (sp, sl) = copy_in(preset)
+    let dir = d.str(d.obj(d.obj(d.get(D_ACTIVITY), GET_CACHE_DIR, [0]), GET_ABS_PATH, [0]))
+    let outpath = if dir.len() > 0 { "${dir}/tsuki-export-${token}.mp4" } else { "/data/local/tmp/tsuki-export-${token}.mp4" }
+    let (op, ol) = copy_in(outpath)
+    lj_put(job, LJ_TOKEN, token.to_u64())
+    lj_put(job, LJ_AT, d.at)
+    lj_put(job, LJ_PROJECT, pp)
+    lj_put(job, LJ_PROJECT_LEN, pl)
+    lj_put(job, LJ_PRESET, sp)
+    lj_put(job, LJ_PRESET_LEN, sl)
+    lj_put(job, LJ_OUTPATH, op)
+    lj_put(job, LJ_OUTPATH_LEN, ol)
+    lj_put(job, LJ_STATUS, 0)
+    lj_put(job, LJ_RESULT, 0)
+    lj_put(job, LJ_RESULT_LEN, 0)
+    let runnable = d.listener(c"java/lang/Runnable", AT_MEDIA_WORK, job)
+    let thread = if runnable != 0 { d.make(TSUKI_NEW_THREAD, [runnable]) } else { 0 }
+    if thread != 0 {
+        d.run(thread, TSUKI_THREAD_START, [0])
+        return .Later
+    }
+    fail_job(d, job, "Could not start the export worker thread")
+    .Later
+}
+
+/// A listener of this part heard something. False when the app need not know.
+pub fn DroidHost.live_event<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, what: u32, about: u64, args: u64) -> bool needs { Vm, std.Unsafe } {
+    if what != AT_MEDIA_DONE { return false }
+    let job = about
+    let token = lj_get(job, LJ_TOKEN).to_u32()
+    let status = lj_get(job, LJ_STATUS).to_u32()
+    let ok = status >= 200 && status < 300
+    let rp = lj_get(job, LJ_RESULT)
+    let rl = lj_get(job, LJ_RESULT_LEN)
+    let text = if rp != 0 && rl > 0 { text_at(rp, rl) } else if ok { "Export finished" } else { "Export failed" }
+    reply_later(mut w, token, ok, text)
+    true
+}
+
+/// Another page has answered (`AT_RESULT`: `code` is -1 for yes, `intent` its answer), or the person was asked for a permission
+/// (`AT_ANSWERED`: look with `d.may`).
+pub fn DroidHost.live_result<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, what: u32, request: u32, code: i32, intent: u64) needs { Vm, std.Unsafe } { }
+
+/// The first page is open, or the app is back in front.
+pub fn DroidHost.live_look<S, Msg>(mut h: DroidHost<S, Msg>, mut w: Wire, first: bool) needs { Vm, std.Unsafe } { }
+
+/// What a listener gives back to Android. Those that return a truth need `d.box_bool`, or the app crashes.
+pub fn Droid.live_answer(d: Droid, kind: u32, name: str, args: u64) -> u64 needs { Vm, std.Unsafe } { 0 }
+
+/// On a thread of its own. It must not touch the app: `d.later(kind, about, 0)` brings the result to `live_event`.
+pub fn Droid.live_work(d: Droid, kind: u32, about: u64, args: u64) needs { Vm, std.Unsafe } {
+    if kind == AT_MEDIA_WORK {
+        let _ = run_media(d.env, about)
+        d.later(AT_MEDIA_DONE, about, 0)
+    }
+}

@@ -355,7 +355,7 @@ test "export: real render plan recomputes on preset and project edits" {
     assert t.text("nav/app/ui/export/plan/key_short") == "Content key ${key0[0..12]}"
     assert t.text("nav/app/ui/export/plan/frames") == "300 frames | 10.00 s | 30 fps"
     assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~14.3 MB at 12000 kbps"
-    assert t.text("nav/app/ui/export/plan/note").starts_with("Video encoding is not part of this build")
+    assert t.text("nav/app/ui/export/plan/note").starts_with("Export renders every frame in pure Blood")
     assert t.text("nav/app/ui/export/pipeline/row_frames") == "Frame grid: 1920x1080 at 30 fps, 300 frames"
     assert t.text("nav/app/ui/export/pipeline/row_bitrate") == "Video bitrate: 12000 kbps (~14.3 MB)"
     assert t.text("nav/app/ui/export/pipeline/row_fps") == "Timeline duration: 10.00 s"
@@ -390,6 +390,25 @@ test "export: real render plan recomputes on preset and project edits" {
     t.tap("nav/app/ui/export/presets/preset_row/preset_square")
     assert t.text("nav/app/ui/export/pipeline/row_frames") == "Frame grid: 1080x1080 at 30 fps, 300 frames"
     assert t.text("nav/app/ui/export/plan/estimate") == "Estimated output ~9.5 MB at 8000 kbps"
+    // Export starts a real media job and shows the reply from the encoder bridge.
+    assert t.text("nav/app/ui/export/job/status") == "Ready to encode H.264 MP4 with Android MediaCodec"
+    t.tap("nav/app/ui/export/job/start")
+    assert t.app.state.exporting == true
+    assert t.text("nav/app/ui/export/job/status") == "Encoding MP4 with Android MediaCodec..."
+    // Preset changes are frozen while a job is running.
+    t.tap("nav/app/ui/export/presets/preset_row/preset_1080p30")
+    assert t.app.state.export_preset == "square"
+    t.reply("media", 200, "Exported 300 frames to /data/user/0/com.tsuki.mai/cache/tsuki-export-1.mp4 (48213 bytes, 1080x1080 at 30 fps)")
+    assert t.app.state.exporting == false
+    assert t.text("nav/app/ui/export/job/status").starts_with("Exported 300 frames to /data/user/0/com.tsuki.mai/cache/tsuki-export-1.mp4")
+    assert t.text("nav/app/ui/export/job/path").contains("tsuki-export-1.mp4")
+    assert t.app.state.notice == "MP4 export finished"
+    // A failed encode is surfaced instead of claiming success.
+    t.tap("nav/app/ui/export/job/start")
+    t.reply("media", 500, "MP4 export failed: No H.264 encoder")
+    assert t.app.state.exporting == false
+    assert t.text("nav/app/ui/export/job/status") == "Export failed: MP4 export failed: No H.264 encoder"
+    assert t.app.state.notice == "Export failed"
 }
 
 test "scripts: built-ins write keys, log, respect budget cancel and undo" {

@@ -1,0 +1,102 @@
+namespace core
+
+test "render: export session resolves presets and parsed projects" {
+    let p = Project.demo()
+    let json = project_to_json(p)
+    let s = export_session(json, "square")
+    assert s.width == 1080
+    assert s.height == 1080
+    assert s.fps == 30.0
+    assert s.total_frames == 300
+    assert s.project.layers.len() == 3
+    let s2 = export_session(json, "720p30")
+    assert s2.width == 1280 && s2.height == 720
+    let m = export_meta(s)
+    assert m.width == 1080 && m.height == 1080 && m.total_frames == 300
+    // Broken JSON falls back to the demo project but keeps the preset geometry.
+    let s3 = export_session("{", "720p30")
+    assert s3.width == 1280 && s3.project.layers.len() == 3
+}
+
+test "render: RGBA frame has the right size, is deterministic and changes over time" {
+    let p = Project.demo()
+    let a = render_rgba(p, 32, 18, 1.2, 36)
+    let b = render_rgba(p, 32, 18, 1.2, 36)
+    assert a.len() == 32 * 18 * 4
+    assert a == b
+    // Every pixel is a valid 8-bit RGBA quadruple with alpha 255.
+    let i: u64 = 0
+    while i < a.len() {
+        assert a[i + 3] == 255
+        i += 4
+    }
+}
+
+test "render: RGBA frames change over time as layers animate" {
+    let p = Project.demo()
+    let dark = render_rgba(p, 24, 14, 0.0, 0)
+    let lit = render_rgba(p, 24, 14, 2.0, 60)
+    assert dark.len() == 24 * 14 * 4
+    assert dark != lit
+}
+
+test "render: glyphs are defined for text and empty for space" {
+    let a: u32 = 'A'
+    let z: u32 = 'z'
+    let capz: u32 = 'Z'
+    let sp: u32 = ' '
+    let zero: u32 = '0'
+    let o: u32 = 'O'
+    assert glyph_bits(a) != 0
+    assert glyph_bits(z) == glyph_bits(capz)
+    assert glyph_bits(sp) == 0
+    assert glyph_bits(zero) != glyph_bits(o)
+}
+
+test "render: RGBA to I420 uses BT.601 limited range and averages chroma" {
+    let black = rgba_to_i420(Vec.filled<u8>(64, 0u8), 4, 4)
+    assert black.len() == 24
+    assert black[0] == 16
+    assert black[16] == 128 && black[20] == 128
+    let white_rgba = Vec.filled<u8>(64, 255u8)
+    let white = rgba_to_i420(white_rgba, 4, 4)
+    assert white[0] == 235
+    assert white[16] == 128 && white[20] == 128
+    // A solid red canvas: Y = 16 + 65.481 = 81, U = 128 - 37.797 = 90, V = 128 + 112 = 240.
+    let red_rgba = Vec.filled<u8>(64, 0u8)
+    let i: u64 = 0
+    while i < 16 {
+        red_rgba[i * 4] = 255
+        i += 1
+    }
+    let red = rgba_to_i420(red_rgba, 4, 4)
+    assert red[0] == 81
+    assert red[16] == 90
+    assert red[20] == 240
+}
+
+test "render: export frame I420 has exact plane sizes and stable bytes" {
+    let s = ExportSession {
+        project: Project.demo()
+        preset_id: "720p30"
+        width: 64
+        height: 36
+        fps: 30.0
+        bitrate_kbps: 1000
+        total_frames: 4
+    }
+    let f0 = export_frame_i420(s, 0)
+    let f0b = export_frame_i420(s, 0)
+    assert f0.len() == 64 * 36 + 32 * 18 * 2
+    assert f0 == f0b
+    let f1 = export_frame_i420(s, 1)
+    assert f1.len() == f0.len()
+    assert f1 != f0
+    // The Y plane is limited-range luma, chroma sits around 128.
+    let y0 = f0[0]
+    assert y0 >= 16 && y0 <= 235
+    let c0 = f0[64 * 36]
+    assert c0 >= 16 && c0 <= 240
+    let rgba = export_frame_rgba(s, 0)
+    assert rgba.len() == 64 * 36 * 4
+}

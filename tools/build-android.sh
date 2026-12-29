@@ -34,6 +34,9 @@ version=$(read_plist CFBundleShortVersionString)
 code=$(read_plist CFBundleVersion)
 
 cd "$bone"
+# Install the pure-Blood Android media bridge: the host hook and the MediaCodec/MediaMuxer worker.
+cp "$root/platform/livedroid.blood.in" bone/livedroid.blood
+cp "$root/platform/media.blood.in" bone/media.blood
 # names.py copies the app to build/app and regenerates the Bone front doors.
 python3 tools/names.py "$root"
 
@@ -41,11 +44,21 @@ python3 tools/names.py "$root"
 # so the copied core lives beside build/app and the dependency points at it.
 rm -rf build/core
 mv build/app/core build/core
-python3 - "$bone/build/app/package.blood" <<'PY'
+python3 - "$bone/build/app/package.blood" "$bone/bone/package.blood" <<'PY'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-s = p.read_text("utf-8").replace('source: .Path { path: "core" }', 'source: .Path { path: "../core" }')
-p.write_bytes(s.encode())
+app = pathlib.Path(sys.argv[1])
+s = app.read_text("utf-8").replace('source: .Path { path: "core" }', 'source: .Path { path: "../core" }')
+app.write_bytes(s.encode())
+bone = pathlib.Path(sys.argv[2])
+b = bone.read_text("utf-8")
+if 'name: "core"' not in b:
+    marker = 'version: "0.1.0"\n'
+    idx = b.find(marker)
+    if idx < 0:
+        sys.exit("bone/package.blood: version not found")
+    idx += len(marker)
+    b = b[:idx] + '    deps: [\n        Dep { name: "core", source: .Path { path: "../build/core" } }\n    ]\n' + b[idx:]
+    bone.write_bytes(b.encode())
 PY
 cat > workspace.blood <<'EOF'
 Workspace { members: ["bone", "entry", "droid", "build/core", "build/app"] }
